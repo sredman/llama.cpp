@@ -695,6 +695,9 @@ struct llama_device {
     bool is_meta;
 
     ggml_backend_dev_t dev;
+
+    // devices used only by tensor buffer overrides: they hold the tensors they were overridden to, but no layers
+    bool no_layers = false;
 };
 
 struct llama_meta_device_get_split_state_userdata {

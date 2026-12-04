@@ -498,6 +498,7 @@ struct common_params {
 
     // offload params
     std::vector<ggml_backend_dev_t> devices; // devices to use for offloading
+    std::vector<std::string> moe_devices; // names of the devices holding only the MoE expert weights, see common_setup_moe_devices
 
     int32_t n_gpu_layers       = -1;    // number of layers to store in VRAM, -1 is auto, <= -2 is all
     int32_t main_gpu           = 0;     // the GPU that is used for scratch and small tensors
@@ -1042,6 +1043,11 @@ using common_init_result_ptr = std::unique_ptr<common_init_result>;
 
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only = false);
 
+// keeps the MoE expert weights of each layer in one of the --moe-devices, by adding tensor buffer overrides for them
+// it also removes those devices from params.devices, so that they get no layers of their own
+// run before common_model_params_to_llama, no-op if --moe-devices is not set
+void common_setup_moe_devices(common_params & params);
+
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
 struct llama_context_params common_context_params_to_llama(const common_params & params);
 
@@ -1305,12 +1311,17 @@ inline llama_model_tensor_buft_override llm_ffn_exps_cpu_override() {
     return { LLM_FFN_EXPS_REGEX, ggml_backend_cpu_buffer_type() };
 }
 
-inline void llm_add_n_cpu_ffn_overrides(int n, const char * ffn_regex, std::vector<llama_model_tensor_buft_override> & overrides) {
+inline void llm_add_ffn_block_override(int idx, const char * ffn_regex, ggml_backend_buffer_type_t buft,
+        std::vector<llama_model_tensor_buft_override> & overrides) {
     // keep strings alive and avoid leaking memory by storing them in a static list
     static std::list<std::string> buft_override_strings;
+    buft_override_strings.push_back(llm_ffn_block_regex(idx, ffn_regex));
+    overrides.push_back({buft_override_strings.back().c_str(), buft});
+}
+
+inline void llm_add_n_cpu_ffn_overrides(int n, const char * ffn_regex, std::vector<llama_model_tensor_buft_override> & overrides) {
     for (int i = 0; i < n; ++i) {
-        buft_override_strings.push_back(llm_ffn_block_regex(i, ffn_regex));
-        overrides.push_back({buft_override_strings.back().c_str(), ggml_backend_cpu_buffer_type()});
+        llm_add_ffn_block_override(i, ffn_regex, ggml_backend_cpu_buffer_type(), overrides);
     }
 }
 

@@ -1236,6 +1236,141 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     return info;
 }
 
+void common_setup_moe_devices(common_params & params) {
+    if (params.moe_devices.empty()) {
+        return;
+    }
+
+    ggml_backend_dev_t dev_cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (dev_cpu == nullptr) {
+        throw std::runtime_error("no CPU backend found");
+    }
+
+    struct moe_target {
+        ggml_backend_dev_t         dev;
+        ggml_backend_buffer_type_t buft;
+        int64_t                    capacity; // bytes of expert weights the device holds, negative for no limit
+    };
+
+    // resolved here and not when parsing the args, because the devices added by --rpc exist only after --rpc is handled
+    ggml_backend_load_all();
+
+    std::vector<ggml_backend_dev_t> devs;
+    for (const auto & name : params.moe_devices) {
+        ggml_backend_dev_t dev = ggml_backend_dev_by_name(name.c_str());
+        if (dev == nullptr) {
+            throw std::invalid_argument(string_format("invalid device: %s", name.c_str()));
+        }
+        if (std::find(devs.begin(), devs.end(), dev) == devs.end()) {
+            devs.push_back(dev);
+        }
+    }
+
+    std::vector<moe_target> targets;
+    for (ggml_backend_dev_t dev : devs) {
+        moe_target t = { dev, ggml_backend_dev_buffer_type(dev), -1 };
+        if (dev != dev_cpu) {
+            if (t.buft == nullptr) {
+                throw std::invalid_argument(string_format("device %s has no buffer type", ggml_backend_dev_name(dev)));
+            }
+            size_t free;
+            size_t total;
+            ggml_backend_dev_memory(dev, &free, &total);
+            t.capacity = (int64_t) free;
+        }
+        targets.push_back(t);
+    }
+
+    // the host keeps the experts of the layers that do not fit in the devices above
+    if (std::none_of(targets.begin(), targets.end(), [&](const moe_target & t) { return t.dev == dev_cpu; })) {
+        targets.push_back({ dev_cpu, ggml_backend_cpu_buffer_type(), -1 });
+    }
+
+    // these devices hold expert weights only, they get no layers of their own
+    for (auto it = params.devices.begin(); it != params.devices.end();) {
+        if (std::find(devs.begin(), devs.end(), *it) != devs.end()) {
+            LOG_INF("%s: %s holds MoE experts only\n", __func__, ggml_backend_dev_name(*it));
+            it = params.devices.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    // size of the expert tensors of each layer, from the model metadata
+    std::map<int, int64_t> exps;
+    bool meta_ok = false;
+
+    const auto paths = params.model.get_paths();
+    if (!paths.empty()) {
+        struct gguf_init_params gguf_params = {
+            /* .no_alloc = */ true,
+            /* .ctx      = */ nullptr,
+        };
+        gguf_context_ptr gguf_ctx(gguf_init_from_file(paths[0].c_str(), gguf_params));
+        if (gguf_ctx) {
+            static const std::regex re_blk("^blk\\.([0-9]{1,9})\\.");
+            static const std::regex re_exps(LLM_FFN_EXPS_REGEX);
+
+            for (int64_t i = 0; i < gguf_get_n_tensors(gguf_ctx.get()); ++i) {
+                const std::string name(gguf_get_tensor_name(gguf_ctx.get(), i));
+                std::smatch match;
+                if (!std::regex_search(name, match, re_blk) || !std::regex_search(name, re_exps)) {
+                    continue;
+                }
+                exps[std::stoi(match[1].str())] += (int64_t) gguf_get_tensor_size(gguf_ctx.get(), i);
+            }
+            meta_ok = true;
+        }
+    }
+
+    auto & overrides = params.tensor_buft_overrides;
+    while (!overrides.empty() && overrides.back().pattern == nullptr) {
+        overrides.pop_back();
+    }
+
+    if (exps.empty()) {
+        if (meta_ok) {
+            LOG_WRN("%s: no MoE expert tensors in %s, --moe-devices has no effect\n", __func__, paths[0].c_str());
+        } else {
+            // without the metadata the layers cannot be shared between the devices
+            LOG_WRN("%s: failed to read the model metadata, keeping all MoE experts on %s\n",
+                __func__, ggml_backend_dev_name(targets[0].dev));
+            overrides.push_back({ LLM_FFN_EXPS_REGEX, targets[0].buft });
+        }
+        overrides.push_back({ nullptr, nullptr });
+        return;
+    }
+
+    // assign the layers to the devices in order, each one takes as many as fit in its free memory
+    std::vector<std::vector<int>> assigned(targets.size());
+    size_t  it_dev = 0;
+    int64_t used   = 0;
+
+    for (const auto & [il, bytes] : exps) {
+        while (it_dev + 1 < targets.size() && targets[it_dev].capacity >= 0 && used + bytes > targets[it_dev].capacity) {
+            ++it_dev;
+            used = 0;
+        }
+        llm_add_ffn_block_override(il, LLM_FFN_EXPS_REGEX, targets[it_dev].buft, overrides);
+        assigned[it_dev].push_back(il);
+        used += bytes;
+    }
+
+    overrides.push_back({ nullptr, nullptr });
+
+    for (size_t id = 0; id < targets.size(); ++id) {
+        if (assigned[id].empty()) {
+            continue;
+        }
+        int64_t bytes = 0;
+        for (const int il : assigned[id]) {
+            bytes += exps[il];
+        }
+        LOG_INF("%s: %10s holds the MoE experts of %3zu layers, %8.2f MiB\n", __func__,
+            ggml_backend_dev_name(targets[id].dev), assigned[id].size(), bytes/1024.0/1024.0);
+    }
+}
+
 void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
     if (!params.fit_params) {
         return;
@@ -1276,6 +1411,8 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
 
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
+    common_setup_moe_devices(params);
+
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 

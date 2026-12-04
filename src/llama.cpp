@@ -300,6 +300,37 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
         }
     }
 
+    // devices that tensors are overridden to must be usable by the scheduler, but they get no layers of their own
+    if (params.tensor_buft_overrides) {
+        for (const llama_model_tensor_buft_override * o = params.tensor_buft_overrides; o->pattern != nullptr; ++o) {
+            ggml_backend_dev_t dev = ggml_backend_buft_get_device(o->buft);
+            if (dev == nullptr) {
+                continue;
+            }
+
+            const auto dev_type = ggml_backend_dev_type(dev);
+            if (dev_type != GGML_BACKEND_DEVICE_TYPE_GPU && dev_type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                continue;
+            }
+
+            const auto it = std::find_if(model->devices.begin(), model->devices.end(),
+                [dev](const llama_device & d) { return d.dev == dev; });
+            if (it != model->devices.end()) {
+                continue;
+            }
+
+            if (model->devices.size() >= llama_max_devices()) {
+                LLAMA_LOG_WARN("%s: too many devices, ignoring %s that tensors are overridden to\n",
+                        __func__, ggml_backend_dev_name(dev));
+                continue;
+            }
+
+            LLAMA_LOG_INFO("%s: adding device %s (%s) for overridden tensors\n",
+                    __func__, ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));
+            model->devices.push_back({false, dev, true});
+        }
+    }
+
     for (const auto & dev : model->devices) {
         ggml_backend_dev_props props;
         ggml_backend_dev_get_props(dev.dev, &props);

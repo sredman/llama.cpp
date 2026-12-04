@@ -1914,12 +1914,21 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     // calculate the split points
-    bool all_zero = tensor_split == nullptr || std::all_of(tensor_split, tensor_split + n_devices(), [](float x) { return x == 0.0f; });
-    std::vector<float> splits(n_devices());
+    // devices that only hold overridden tensors take no part in the split, see llama_prepare_model_devices
+    std::vector<size_t> id_layer;
+    for (size_t id = 0; id < devices.size(); ++id) {
+        if (!devices[id].no_layers) {
+            id_layer.push_back(id);
+        }
+    }
+
+    bool all_zero = tensor_split == nullptr || std::all_of(id_layer.begin(), id_layer.end(),
+        [&](size_t id) { return tensor_split[id] == 0.0f; });
+    std::vector<float> splits(id_layer.size());
     if (all_zero) {
         // default split, by free memory
-        for (size_t i = 0; i < n_devices(); ++i) {
-            ggml_backend_dev_t dev = devices[i].dev;
+        for (size_t k = 0; k < id_layer.size(); ++k) {
+            ggml_backend_dev_t dev = devices[id_layer[k]].dev;
             size_t total;
             size_t free;
             ggml_backend_dev_memory(dev, &free, &total);
@@ -1930,32 +1939,34 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             if (free == 0 && total == 0) {
                 ggml_backend_dev_memory(cpu_dev, &free, &total);
             }
-            splits[i] = free;
+            splits[k] = free;
         }
     } else {
-        std::copy(tensor_split, tensor_split + n_devices(), splits.begin());
+        for (size_t k = 0; k < id_layer.size(); ++k) {
+            splits[k] = tensor_split[id_layer[k]];
+        }
     }
 
     // sum and normalize the splits to get the split points
     float split_sum = 0.0f;
-    for (size_t i = 0; i < n_devices(); ++i) {
-        split_sum += splits[i];
-        splits[i] = split_sum;
+    for (size_t k = 0; k < id_layer.size(); ++k) {
+        split_sum += splits[k];
+        splits[k] = split_sum;
     }
-    for (size_t i = 0; i < n_devices(); ++i) {
-        splits[i] = split_sum != 0.0f ? splits[i] / split_sum : float(i + 1) / n_devices();
+    for (size_t k = 0; k < id_layer.size(); ++k) {
+        splits[k] = split_sum != 0.0f ? splits[k] / split_sum : float(k + 1) / id_layer.size();
     }
 
     const int i_gpu_start = std::max(n_layer_all + 1 - n_gpu_layers, 0);
-    const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_layer_all + 1);
+    const int act_gpu_layers = id_layer.empty() ? 0 : std::min(n_gpu_layers, n_layer_all + 1);
     auto get_layer_buft_list = [&](int il) -> llama_model::impl::layer_dev {
         const bool is_swa = il < n_layer_all && hparams.is_swa(il);
         if (il < i_gpu_start || (il - i_gpu_start) >= act_gpu_layers) {
             LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", il, ggml_backend_dev_name(cpu_dev), is_swa);
             return {cpu_dev, &pimpl->cpu_buft_list};
         }
-        const int layer_gpu = std::upper_bound(splits.begin(), splits.begin() + n_devices(), float(il - i_gpu_start)/act_gpu_layers) - splits.begin();
-        auto * dev = devices.at(layer_gpu).dev;
+        const int layer_gpu = std::upper_bound(splits.begin(), splits.end(), float(il - i_gpu_start)/act_gpu_layers) - splits.begin();
+        auto * dev = devices.at(id_layer[layer_gpu]).dev;
         LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", il, ggml_backend_dev_name(dev), is_swa);
         return {dev, &pimpl->gpu_buft_list.at(dev)};
     };
