@@ -1005,6 +1005,20 @@ struct llama_model {
     };
     std::vector<mapping> get_mappings() const;
 
+    // the model files the tensors were loaded from, mapped or not
+    struct file_info {
+        std::string path;
+        size_t      size;
+    };
+    const std::vector<file_info> & get_files() const;
+
+    // where the data of a tensor lives in the model files, nullptr if it was not loaded from a file
+    struct tensor_location {
+        uint16_t idx;  // index in get_files()
+        size_t   offs; // byte offset of the tensor data within the file
+    };
+    const tensor_location * get_tensor_location(const ggml_tensor * t) const;
+
     // for quantize-stats only
     std::vector<std::pair<std::string, struct ggml_tensor *>> tensors_by_name;
 
