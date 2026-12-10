@@ -1993,6 +1993,34 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
             w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : w_s) : nullptr,
             x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : x_s) : nullptr);
 
+    // experts that live on a device are computed there, else the scheduler copies the weights to the backend running the layer
+    // host buffers are excluded: --cpu-moe and the MoE cache keep working as before
+    if ((slots == nullptr || !cached) && w->buffer != nullptr && !ggml_backend_buffer_is_host(w->buffer)) {
+        const ggml_backend_dev_t dev_w = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer));
+        const enum ggml_backend_dev_type type_w = ggml_backend_dev_type(dev_w);
+        if (type_w == GGML_BACKEND_DEVICE_TYPE_GPU || type_w == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            const int n_backends = ggml_backend_sched_get_n_backends(sched);
+            for (int ib = 0; ib < n_backends; ++ib) {
+                ggml_backend_t backend = ggml_backend_sched_get_backend(sched, ib);
+                if (ggml_backend_get_device(backend) != dev_w) {
+                    continue;
+                }
+                // set_tensor_backend does not validate the op, an unsupported one would abort inside the backend
+                if (ggml_backend_supports_op(backend, res)) {
+                    ggml_backend_sched_set_tensor_backend(sched, res, backend);
+                } else {
+                    static bool warned = false;
+                    if (!warned) {
+                        warned = true;
+                        LLAMA_LOG_WARN("%s: %s does not support the expert matmul, its weights may be copied to another backend\n",
+                            __func__, ggml_backend_dev_name(dev_w));
+                    }
+                }
+                break;
+            }
+        }
+    }
+
     if (w->type == GGML_TYPE_NVFP4) {
         ggml_prec_set_acc(res, GGML_PREC_BF16);
     }
