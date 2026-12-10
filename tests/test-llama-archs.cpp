@@ -7,6 +7,7 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
+#include "../src/llama-moe-cache.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -970,10 +971,12 @@ static llama_model_ptr get_model(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false) {
-    GGML_ASSERT((gguf_ctx == nullptr) != (file == nullptr));
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false,
+        const llama_load_mode load_mode = LLAMA_LOAD_MODE_AUTO, const char * path = nullptr) {
+    GGML_ASSERT((gguf_ctx != nullptr) + (file != nullptr) + (path != nullptr) == 1);
     llama_model_params model_params = llama_model_default_params();
     model_params.progress_callback = silent_model_load_progress;
+    model_params.load_mode = load_mode;
     std::vector<ggml_backend_dev_t> devs_copy = devs;
     devs_copy.push_back(nullptr);
     model_params.devices = devs_copy.data();
@@ -983,7 +986,9 @@ static llama_model_ptr get_model(
     tensor_data_params tensor_params = { seed, stdev, pos_invariant };
     llama_model_ptr model(gguf_ctx != nullptr ?
         llama_model_init_from_user(gguf_ctx, set_tensor_data, &tensor_params, model_params) :
-        llama_model_load_from_file_ptr(file, model_params));
+        file != nullptr ?
+        llama_model_load_from_file_ptr(file, model_params) :
+        llama_model_load_from_file(path, model_params));
     if (!model) {
         throw std::runtime_error("failed to create llama model");
     }
@@ -994,8 +999,9 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER, bool encode = false,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0) {
-    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides);
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0,
+        const llama_load_mode load_mode = LLAMA_LOAD_MODE_AUTO, const char * path = nullptr) {
+    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides, false, load_mode, path);
 
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx = 0;
@@ -1440,6 +1446,8 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         llama_split_mode                split_mode;
         bool                            host_experts; // keep the experts in host memory, see host_experts_test
         size_t                          moe_cache_size;
+        llama_load_mode                 load_mode      = LLAMA_LOAD_MODE_AUTO; // DIRECT_IO loads the model from a file, its cache fills are then read from the file
+        ggml_backend_buffer_type_t      experts_buft   = nullptr;              // place the experts on this buffer type instead of on the layer devices
 
         device_config(std::vector<ggml_backend_dev_t> devs, std::string name, llama_split_mode split_mode, bool host_experts = false, size_t moe_cache_size = 0)
             : devs(std::move(devs)), label(std::move(name)), split_mode(split_mode), host_experts(host_experts), moe_cache_size(moe_cache_size) {}
@@ -1493,6 +1501,34 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                     dev_configs.emplace_back(devices_meta, "MoE cache, layer split", LLAMA_SPLIT_MODE_LAYER, true, 1536*1024);
                     max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                 }
+
+                // the model is loaded from a file with direct I/O: there are no mappings, so the cache fills
+                // can only be read from the file, never staged through host memory
+                device_config dc_direct_io(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache, direct I/O", LLAMA_SPLIT_MODE_LAYER, true, 1536*1024);
+                dc_direct_io.load_mode = LLAMA_LOAD_MODE_DIRECT_IO;
+                dev_configs.push_back(dc_direct_io);
+                max_device_label_length = std::max(max_device_label_length, dc_direct_io.label.length());
+            }
+
+            // the experts live on an RPC device while the layers stay on a local GPU: the cache fills them
+            // from the model files, the expert device is never read from and no host copy is kept
+            ggml_backend_dev_t rpc_dev = nullptr;
+            ggml_backend_dev_t layer_dev = nullptr;
+            for (ggml_backend_dev_t dev : devices_meta) {
+                if (strncmp(ggml_backend_dev_name(dev), "RPC", 3) == 0) {
+                    if (rpc_dev == nullptr) {
+                        rpc_dev = dev;
+                    }
+                } else if (layer_dev == nullptr &&
+                        (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU)) {
+                    layer_dev = dev;
+                }
+            }
+            if (rpc_dev != nullptr && layer_dev != nullptr) {
+                device_config dc_rpc(std::vector<ggml_backend_dev_t>{layer_dev}, "MoE cache, RPC experts", LLAMA_SPLIT_MODE_LAYER, false, 1536*1024);
+                dc_rpc.experts_buft = ggml_backend_dev_buffer_type(rpc_dev);
+                dev_configs.push_back(dc_rpc);
+                max_device_label_length = std::max(max_device_label_length, dc_rpc.label.length());
             }
         }
     }
@@ -1547,10 +1583,17 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
             std::pair<llama_model_ptr, llama_context_ptr> model_and_ctx_cpu;
             std::vector<float> logits_cpu;
             for (device_config & dc : dev_configs) {
-                if (dc.host_experts && (!moe || !host_experts_test(arch))) {
+                if ((dc.host_experts || dc.experts_buft != nullptr) && (!moe || !host_experts_test(arch))) {
                     continue;
                 }
-                const llama_model_tensor_buft_override * overrides = dc.host_experts ? host_experts_overrides : nullptr;
+                // the direct I/O and the RPC experts configs load the model back from a saved file
+                if ((dc.load_mode == LLAMA_LOAD_MODE_DIRECT_IO || dc.experts_buft != nullptr) && !llama_arch_supports_save(arch)) {
+                    continue;
+                }
+                llama_model_tensor_buft_override xdev_overrides[] = { { LLM_FFN_EXPS_REGEX, dc.experts_buft }, { nullptr, nullptr } };
+                const llama_model_tensor_buft_override * overrides =
+                    dc.host_experts ? host_experts_overrides :
+                    dc.experts_buft != nullptr ? xdev_overrides : nullptr;
 
                 // print test config first; should anything fail during model loading or inference, at least we know which test case caused it
                 LOG(template_row_cfg.c_str(), llama_arch_name(arch), dc.label.c_str(), config_name.c_str());
@@ -1567,6 +1610,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 bool skip = !arch_supported(arch) || (dc.split_mode == LLAMA_SPLIT_MODE_TENSOR && dc.devs.empty());
                 bool test_executed = false;
                 bool test_ok = true;
+                std::string model_path; // the saved model of the configs whose fills come from the model files
                 if (!skip) {
                     if (logits_cpu.empty()) {
                         model_and_ctx_cpu = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, encode);
@@ -1574,7 +1618,18 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                     }
                     if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llama_arch_supports_sm_tensor(arch)) {
                         test_executed = true;
-                        model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size);
+                        // the configs whose fills must come from the model files: the direct I/O load has no mappings,
+                        // and the experts on another device have no host copy to fall back on; both load the synthetic
+                        // model back from a saved file, since the fills are sourced from the files
+                        const bool expect_file_fills = dc.load_mode == LLAMA_LOAD_MODE_DIRECT_IO || dc.experts_buft != nullptr;
+                        const size_t fill_bytes_before = expect_file_fills ? llama_moe_cache_file_fill_bytes() : 0;
+                        if (expect_file_fills) {
+                            model_path = get_tmp_gguf_path();
+                            llama_model_save_to_file(model_and_ctx_cpu.first.get(), model_path.c_str());
+                            model_and_ctx_dev = get_model_and_ctx(nullptr, nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.load_mode, model_path.c_str());
+                        } else {
+                            model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.load_mode);
+                        }
                         logits_dev = get_logits(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, encode);
                         const double nmse_val = nmse(logits_cpu, logits_dev);
                         snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", nmse_val);
@@ -1584,6 +1639,11 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         if (nmse_val > nmse_max) {
                             test_ok = false;
                             status_nmse = "\033[1;31mFAIL\033[0m";
+                        }
+                        // a silent fallback to host memory would pass NMSE anyway, so check that the fills came from the files
+                        if (expect_file_fills && llama_moe_cache_file_fill_bytes() <= fill_bytes_before) {
+                            test_ok = false;
+                            status_nmse = "\033[1;31mFAIL\033[0m (no file fills)";
                         }
 
                         // chunked decode matches a single batch only with causal attention over a memory
@@ -1669,6 +1729,10 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
 
                         fclose(file);
                         std::filesystem::remove(path);
+                    }
+
+                    if (!model_path.empty()) {
+                        std::filesystem::remove(model_path);
                     }
                 }
 
