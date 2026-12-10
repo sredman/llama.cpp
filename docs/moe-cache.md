@@ -11,6 +11,14 @@ The cache hits run on the device. With `--moe-cache-cpu-share F` the CPU compute
 
 When the model does not fit in RAM, the experts that are not in the page cache are read from the disk when they are uploaded. Through mmap, these reads are page faults: the upload takes them one at a time, far below the speed of the disk, and faults from more threads wait on the page cache lock of the model file. So when the mmap'd host experts are more than 1.2 times the available memory (the smaller of the available RAM and the cgroup limit), the MoE cache reads them with direct I/O (`O_DIRECT` on Linux, unbuffered overlapped reads on Windows) on 8 threads into a ring of pinned slots (64 MiB per GPU), and uploads each slot as soon as its read is done, so that the reads overlap the uploads. This applies to the cache misses and to the experts uploaded for large batches (prompt processing), and only to experts that are mmap'd (the default load mode). Closer to the limit, the page cache still holds most of the experts used in decode, so mmap stays faster there. `LLAMA_MOE_CACHE_DIRECT_IO=0` keeps the reads through mmap, `LLAMA_MOE_CACHE_DIRECT_IO=1` uses direct I/O whatever the model size.
 
+## Expert placement
+
+`--moe-devices <dev[:MiB],..>` keeps the expert weights of whole layers on the named devices, for example `--moe-devices RPC0:4096`. Each device takes as many layers as fit in its budget, in the order given, and the experts that do not fit stay in host memory. The optional per-device capacity in MiB caps the budget, which matters when the reported free memory is shared system RAM, as with an APU.
+
+The placed layers are not cached: the cache keeps the hot experts of the host layers, and the expert matmuls of the placed layers run on the device holding their weights, so that the scheduler does not copy the weights to another backend. Host experts (`-cmoe`, `-ncmoe`, `-ot`) are unaffected.
+
+With `--split-mode none`, `-ot` pointing at a device that is not in `--device` now adds that device as a device without layers, instead of dropping it.
+
 ## Picking the arguments
 
 Put the script in front of your server command:
