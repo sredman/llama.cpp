@@ -2730,9 +2730,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_DEVICE"));
     add_opt(common_arg(
-        {"-moe-dev", "--moe-devices"}, "<dev1,dev2,..>",
+        {"-moe-dev", "--moe-devices"}, "<dev[:MiB],..>",
         "comma-separated list of devices holding only the MoE expert weights, the other devices get the rest of the model\n"
         "(experts that do not fit in these devices are kept in host memory)\n"
+        "an optional per-device capacity in MiB caps the expert budget, e.g. Vulkan0:4096\n"
         "use --list-devices to see a list of available devices",
         [](common_params & params, const std::string & value) {
             // resolved when the model is loaded, so that devices added by --rpc are available

@@ -18,6 +18,7 @@
 #include <cinttypes>
 #include <climits>
 #include <cmath>
+#include <cstdint>
 #include <chrono>
 #include <cstdarg>
 #include <cstring>
@@ -1256,10 +1257,27 @@ void common_setup_moe_devices(common_params & params) {
     ggml_backend_load_all();
 
     std::vector<ggml_backend_dev_t> devs;
-    for (const auto & name : params.moe_devices) {
+    std::map<ggml_backend_dev_t, int64_t> caps; // expert budget per device set by the user, in bytes
+    for (const auto & entry : params.moe_devices) {
+        std::string name = entry;
+        int64_t cap = -1;
+        const size_t pos = name.find(':');
+        if (pos != std::string::npos) {
+            const std::string cap_str = name.substr(pos + 1);
+            name = name.substr(0, pos);
+            std::istringstream iss(cap_str);
+            long long cap_val;
+            if (!(iss >> cap_val) || !iss.eof() || cap_val <= 0 || cap_val > INT64_MAX / (1024*1024)) {
+                throw std::invalid_argument(string_format("invalid expert capacity: %s", cap_str.c_str()));
+            }
+            cap = cap_val * 1024 * 1024;
+        }
         ggml_backend_dev_t dev = ggml_backend_dev_by_name(name.c_str());
         if (dev == nullptr) {
             throw std::invalid_argument(string_format("invalid device: %s", name.c_str()));
+        }
+        if (cap >= 0) {
+            caps[dev] = cap;
         }
         if (std::find(devs.begin(), devs.end(), dev) == devs.end()) {
             devs.push_back(dev);
@@ -1277,6 +1295,12 @@ void common_setup_moe_devices(common_params & params) {
             size_t total;
             ggml_backend_dev_memory(dev, &free, &total);
             t.capacity = (int64_t) free;
+            // an explicit cap limits the budget: the free memory reported by an APU is shared system RAM
+            const auto it_cap = caps.find(dev);
+            if (it_cap != caps.end()) {
+                t.capacity = std::min(t.capacity, it_cap->second);
+                LOG_INF("%s: %s expert budget capped at %.2f MiB\n", __func__, ggml_backend_dev_name(dev), it_cap->second/1024.0/1024.0);
+            }
         }
         targets.push_back(t);
     }
