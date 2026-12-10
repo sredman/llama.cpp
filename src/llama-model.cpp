@@ -1480,6 +1480,12 @@ struct llama_model::impl {
     llama_mmaps mappings;
     std::vector<std::string> mapping_paths;
 
+    // the model files and where each tensor's data lives in them, see get_files() and get_tensor_location(),
+    // the locations are keyed by tensor name: the loader duplicates the tensors it describes, so their
+    // descriptors are not the pointers the model ends up using
+    std::vector<llama_model::file_info> file_infos;
+    std::unordered_map<std::string, llama_model::tensor_location> tensor_locations;
+
     // objects representing data potentially being locked in memory
     llama_mlocks mlock_bufs;
     llama_mlocks mlock_mmaps;
@@ -2186,6 +2192,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    // record where each tensor's data lives in the model files, so that readers like the MoE cache
+    // can fetch the bytes back without going through host memory
+    for (const auto & it : ml.weights_map) {
+        pimpl->tensor_locations.emplace(it.first, llama_model::tensor_location{ it.second.idx, it.second.offs });
+    }
+    for (const auto & f : ml.files) {
+        pimpl->file_infos.push_back({ f->path(), f->size() });
+    }
+
     if (use_mmap_buffer) {
         for (size_t idx = 0; idx < ml.mappings.size(); idx++) {
             pimpl->mapping_paths.emplace_back(ml.files.at(idx)->path());
@@ -2646,6 +2661,15 @@ std::vector<llama_model::mapping> llama_model::get_mappings() const {
         res.push_back({ pimpl->mapping_paths[i], pimpl->mappings[i]->addr(), pimpl->mappings[i]->size() });
     }
     return res;
+}
+
+const std::vector<llama_model::file_info> & llama_model::get_files() const {
+    return pimpl->file_infos;
+}
+
+const llama_model::tensor_location * llama_model::get_tensor_location(const ggml_tensor * t) const {
+    const auto it = pimpl->tensor_locations.find(ggml_get_name(t));
+    return it != pimpl->tensor_locations.end() ? &it->second : nullptr;
 }
 
 bool llama_model::no_alloc() const {
