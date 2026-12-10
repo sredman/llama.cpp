@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <condition_variable>
@@ -61,6 +62,7 @@ struct moe_cache_lru {
     int32_t head[n_class];
     int32_t tail[n_class];
     std::vector<int8_t>  list_of; // [n_slots] class list of the slot
+    std::vector<int8_t>  filling; // [n_slots] slots whose fill is queued, skipped as victims until the fills are done
     int32_t n_filled = 0;         // slots that hold an expert
 
     std::vector<float>   crf;      // [n_layer*n_expert]
@@ -93,6 +95,7 @@ struct moe_cache_lru {
         head[0] = 0;
         tail[0] = n_slots - 1;
         list_of.assign(n_slots, 0);
+        filling.assign(n_slots, 0);
         crf.assign((size_t) n_layer*n_expert, 0.0f);
         last_use.assign((size_t) n_layer*n_expert, -1);
         clock.assign(n_layer, 0);
@@ -159,10 +162,10 @@ struct moe_cache_lru {
         return seen[key_expert(key)] == seen_gen;
     }
 
-    // the least recently used slot of list c that this plan() does not select, -1 if none
+    // the least recently used slot of list c that this plan() does not select and is not being filled, -1 if none
     int32_t candidate(int c, int32_t il) const {
         for (int32_t s = head[c]; s >= 0; s = next[s]) {
-            if (!is_selected(il, key_of[s])) {
+            if (!filling[s] && !is_selected(il, key_of[s])) {
                 return s;
             }
         }
@@ -300,6 +303,7 @@ struct moe_cache_lru {
             slots[e]  = s;
             move(s, class_of(key));
             fills.push_back({ e, s });
+            filling[s] = 1; // cleared by the next copy(), the scheduler drains the fills before it runs
         }
         clock[il] += n_tokens;
         return true;
@@ -307,6 +311,9 @@ struct moe_cache_lru {
 };
 
 using llama_moe_cache_scales = std::array<ggml_tensor *, LLAMA_MOE_CACHE_SCALE_COUNT>;
+
+// total bytes of the cache fills read from the model files, see llama_moe_cache_file_fill_bytes()
+std::atomic<size_t> g_moe_cache_file_fill_bytes{ 0 };
 
 // gate, up, down or gate_up, down
 static std::vector<ggml_tensor *> llama_moe_cache_layer_experts(const llama_layer & layer, const llama_weight_scales * ws = nullptr, std::vector<llama_moe_cache_scales> * scales = nullptr) {
@@ -338,6 +345,11 @@ static bool llama_moe_cache_is_host_weight(const ggml_tensor * t) {
     return t->buffer != nullptr &&
         ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
         ggml_backend_buffer_is_host(t->buffer);
+}
+
+// the host address of the data of a tensor whose buffer is in host memory, nullptr otherwise
+static const uint8_t * llama_moe_cache_host_ptr(const ggml_tensor * t) {
+    return t->buffer != nullptr && ggml_backend_buffer_is_host(t->buffer) ? (const uint8_t *) t->data : nullptr;
 }
 
 // memory the page cache of the model files can use: MemAvailable, or less under a cgroup memory limit, 0 if unknown
@@ -407,15 +419,20 @@ static size_t llama_moe_cache_mem_available() {
 #endif
 }
 
-// reads host experts from the mmap'd model files with O_DIRECT into a ring of pinned slots, and uploads each slot as soon as its read is done
+// reads the experts that are uploaded from the model files with O_DIRECT into a ring of pinned slots, and uploads each slot as soon as its read is done
+// the source of a fill is a position in a model file, so that experts that do not live in host memory can be uploaded too
 // when the model does not fit in RAM, an upload from mmap reads the missing pages one fault at a time, and faults from more threads wait on the page cache lock of the file
 struct moe_cache_reader {
     struct range {
         ggml_tensor   * dst;
-        size_t          offs; // in dst
-        const uint8_t * src;  // in a mapping
+        size_t          offs;      // in dst
+        const uint8_t * src;       // host address of the source bytes, nullptr when there is none
         size_t          size;
+        uint16_t        file_idx;  // index in the model files, no_file when the source is not known to live in one
+        size_t          file_offs; // byte offset of the source bytes within the file
     };
+
+    static constexpr uint16_t no_file = UINT16_MAX;
 
     static constexpr int32_t n_threads = 8;
     static constexpr size_t  slot_size = 2ull*1024*1024; // per read
@@ -427,10 +444,11 @@ struct moe_cache_reader {
     using native_file = int;
 #endif
 
+    // one entry per model file, at the index the locations refer to; ok is false for the files that cannot be read
     struct file {
-        const uint8_t * addr;
-        size_t size;
-        size_t align;
+        bool        ok;
+        size_t      size;
+        size_t      align;
         std::unique_ptr<llama_file> f;
         native_file fd;
     };
@@ -478,30 +496,86 @@ struct moe_cache_reader {
     size_t n_taken = 0;
     bool   stop    = false;
 
+    // one aligned read at offset 0, so that a file that cannot be read is skipped here and not during generation
+    static bool probe(llama_file & f, size_t align, size_t size) {
+#if defined(__linux__) || defined(_WIN32)
+        if (size < align) {
+            // too small for an aligned read, the open with O_DIRECT is the check
+            return true;
+        }
+        std::vector<uint8_t> raw(2*align);
+        uint8_t * buf = (uint8_t *) (((uintptr_t) raw.data() + align - 1) & ~(align - 1));
+#ifdef _WIN32
+        DWORD n = 0;
+        const HANDLE h = (HANDLE) _get_osfhandle(f.file_id());
+        const bool res = ReadFile(h, buf, (DWORD) align, &n, nullptr);
+        return res && n == align;
+#else
+        size_t done = 0;
+        while (done < align) {
+            const ssize_t n = pread(f.file_id(), buf + done, align - done, 0);
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            if (n <= 0) {
+                return false;
+            }
+            done += (size_t) n;
+        }
+        return true;
+#endif
+#else
+        GGML_UNUSED(f);
+        GGML_UNUSED(align);
+        GGML_UNUSED(size);
+        return false;
+#endif
+    }
+
     moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends) {
 #if defined(__linux__) || defined(_WIN32)
         size_t align_max = 1;
-        for (const auto & m : model.get_mappings()) {
-            auto f = std::make_unique<llama_file>(m.path.c_str(), "rb", true);
-            const size_t align = f->read_alignment();
-            if (!f->has_direct_io() || f->size() != m.size || align == 0 || (align & (align - 1)) != 0 || align > slot_size) {
-                LLAMA_LOG_WARN("%s: no direct I/O for %s, its experts are read through mmap\n", __func__, m.path.c_str());
+        bool any_ok = false;
+        for (const auto & fi : model.get_files()) {
+            if (fi.path.empty() || fi.size == 0) {
+                files.push_back({ false, fi.size, 1, nullptr, native_file{} });
+                continue;
+            }
+            std::unique_ptr<llama_file> f;
+            size_t align = 1;
+            bool bad = false;
+            try {
+                // opened with O_DIRECT whatever the load mode did, the alignment the reads require comes from the open
+                f = std::make_unique<llama_file>(fi.path.c_str(), "rb", true);
+                align = f->read_alignment();
+                bad = !f->has_direct_io() || f->size() != fi.size || align == 0 || (align & (align - 1)) != 0 || align > slot_size || !probe(*f, align, fi.size);
+            } catch (const std::exception & err) {
+                // the file cannot be reopened, e.g. a model built in memory has no real path
+                LLAMA_LOG_DEBUG("%s: %s cannot be opened, it cannot source the cache fills: %s\n", __func__, fi.path.c_str(), err.what());
+                files.push_back({ false, fi.size, 1, nullptr, native_file{} });
+                continue;
+            }
+            if (bad) {
+                LLAMA_LOG_WARN("%s: %s cannot be read with direct I/O, it cannot source the cache fills\n", __func__, fi.path.c_str());
+                files.push_back({ false, fi.size, align, nullptr, native_file{} });
                 continue;
             }
 #ifdef _WIN32
             const HANDLE fd = ReOpenFile((HANDLE) _get_osfhandle(f->file_id()), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED);
             if (fd == INVALID_HANDLE_VALUE) {
-                LLAMA_LOG_WARN("%s: no direct I/O for %s, its experts are read through mmap\n", __func__, m.path.c_str());
+                LLAMA_LOG_WARN("%s: %s cannot be read with direct I/O, it cannot source the cache fills\n", __func__, fi.path.c_str());
+                files.push_back({ false, fi.size, align, nullptr, native_file{} });
                 continue;
             }
 #else
             const int fd = f->file_id();
 #endif
             align_max = std::max(align_max, align);
-            files.push_back({ (const uint8_t *) m.addr, m.size, align, std::move(f), fd });
+            any_ok = true;
+            files.push_back({ true, fi.size, align, std::move(f), fd });
         }
-        if (files.empty()) {
-            LLAMA_LOG_WARN("%s: the experts are not mmap'd from the model files, direct I/O is not used\n", __func__);
+        if (!any_ok) {
+            LLAMA_LOG_WARN("%s: no model file supports direct I/O, the cache fills are read through host memory\n", __func__);
             return;
         }
         for (ggml_backend_t backend : backends) {
@@ -553,18 +627,23 @@ struct moe_cache_reader {
         }
 #ifdef _WIN32
         for (const file & f : files) {
-            CloseHandle(f.fd);
+            if (f.ok) {
+                CloseHandle(f.fd);
+            }
         }
 #endif
     }
 
-    const file * find(const uint8_t * p, size_t size) const {
-        for (const file & f : files) {
-            if (p >= f.addr && p + size <= f.addr + f.size) {
-                return &f;
-            }
+    // the model file a range reads from, nullptr if its position is unknown, unreadable or out of bounds
+    const file * file_for(const range & r) const {
+        if (r.file_idx == no_file || r.file_idx >= files.size()) {
+            return nullptr;
         }
-        return nullptr;
+        const file & f = files[r.file_idx];
+        if (!f.ok || r.file_offs >= f.size) {
+            return nullptr;
+        }
+        return &f;
     }
 
     // a short read continues at an aligned offset
@@ -630,11 +709,14 @@ struct moe_cache_reader {
         }
     }
 
-    // the ranges outside of the mappings with direct I/O are uploaded from their source
+    // the ranges whose source is not a readable position in a model file are uploaded from their host address
     void upload(ggml_backend_t backend, const std::vector<range> & ranges) {
         const auto it = stages.find(backend);
         if (!ok || it == stages.end()) {
             for (const range & r : ranges) {
+                if (r.src == nullptr) {
+                    GGML_ABORT("a MoE cache fill failed and its expert has no host copy to fall back on");
+                }
                 ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
             }
             return;
@@ -644,18 +726,23 @@ struct moe_cache_reader {
         // the workers are idle between uploads
         pieces.clear();
         for (const range & r : ranges) {
-            const file * f = find(r.src, r.size);
+            const file * f = file_for(r);
             if (f == nullptr) {
+                if (r.src == nullptr) {
+                    GGML_ABORT("the MoE cache cannot source a fill from the model files and its expert has no host copy");
+                }
                 ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
                 continue;
             }
-            for (size_t done = 0; done < r.size; ) {
-                const size_t offs   = (r.src - f->addr) + done;
+            // a range may reach past the end of the file, the large-batch padding of the last expert does
+            const size_t size = std::min(r.size, f->size - r.file_offs);
+            for (size_t done = 0; done < size; ) {
+                const size_t offs   = r.file_offs + done;
                 const size_t skew   = offs & (f->align - 1);
-                const size_t n      = std::min(r.size - done, slot_size - skew);
+                const size_t n      = std::min(size - done, slot_size - skew);
                 const size_t n_read = GGML_PAD(skew + n, f->align);
                 const size_t start  = offs - skew;
-                pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src + done, skew, n });
+                pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src != nullptr ? r.src + done : nullptr, skew, n });
                 done += n;
             }
         }
@@ -704,7 +791,11 @@ struct moe_cache_reader {
                 }
                 s.busy = true;
                 bytes += p.n;
+                g_moe_cache_file_fill_bytes.fetch_add(p.n, std::memory_order_relaxed);
             } else {
+                if (p.src == nullptr) {
+                    GGML_ABORT("a MoE cache direct I/O read failed and its expert has no host copy to fall back on");
+                }
                 ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
             }
         }
@@ -713,6 +804,30 @@ struct moe_cache_reader {
     }
 };
 
+// whether at least one of the model files can source the cache fills with direct I/O
+static bool llama_moe_cache_files_usable(const llama_model & model) {
+#if defined(__linux__) || defined(_WIN32)
+    for (const auto & fi : model.get_files()) {
+        if (fi.path.empty() || fi.size == 0) {
+            continue;
+        }
+        try {
+            // opened with O_DIRECT whatever the load mode did, the alignment the reads require comes from the open
+            llama_file f(fi.path.c_str(), "rb", true);
+            const size_t align = f.read_alignment();
+            if (f.has_direct_io() && f.size() == fi.size && align > 0 && (align & (align - 1)) == 0 &&
+                    align <= moe_cache_reader::slot_size && moe_cache_reader::probe(f, align, fi.size)) {
+                return true;
+            }
+        } catch (const std::exception & err) {
+            // the file cannot be reopened, e.g. a model built in memory has no real path
+            LLAMA_LOG_DEBUG("%s: %s cannot be opened, it cannot source the cache fills: %s\n", __func__, fi.path.c_str(), err.what());
+        }
+    }
+#endif
+    return false;
+}
+
 }
 
 struct llama_moe_cache::impl {
@@ -720,7 +835,7 @@ struct llama_moe_cache::impl {
     struct device {
         ggml_backend_t backend;
         ggml_backend_buffer_type_t buft;
-        size_t host_bytes = 0; // host experts of the layers it caches
+        size_t host_bytes = 0; // experts of the layers it caches, filled from host memory or from the model files
         double split = 0.0;    // share of the budget
 
         // banks and their views
@@ -745,14 +860,23 @@ struct llama_moe_cache::impl {
 
     struct layer {
         int32_t ig = -1;                    // -1 if the layer is not cached
+        bool host_experts = false;          // all the experts of the layer are in host memory, the misses can be computed on the CPU
         ggml_tensor * slot_map = nullptr;   // I32 [1, n_expert] in host memory
         ggml_tensor * slot_map_cpu = nullptr; // looked up in place of slot_map by the graphs with a CPU part, if cpu_share > 0, its data is not used
         ggml_tensor * cpu_map  = nullptr;   // I32 [1, n_expert] in host memory, if cpu_share > 0
         std::vector<int32_t> cpu_experts;   // experts set in cpu_map
         uint32_t cpu_acc = 0;               // fraction of a miss carried over to the next plan, in 1/65536
         int32_t n_used = 0;                 // experts selected per token by the graph, set by build_lookup
-        std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
+        std::vector<ggml_tensor *> experts; // expert tensors of the layer, in host memory or on another device, in the order of the banks
         std::vector<std::array<std::vector<float>, LLAMA_MOE_CACHE_SCALE_COUNT>> scales;
+
+        // where the bytes of an expert tensor come from: a position in a model file when it can be read, else their host address
+        struct expert_src {
+            const uint8_t * ptr = nullptr;                     // host address of the tensor data, nullptr when it lives on a device
+            uint16_t        file_idx = moe_cache_reader::no_file; // index in the model files
+            size_t          file_offs = 0;                     // byte offset of the tensor data within the file
+        };
+        std::vector<expert_src> sources; // per expert tensor, in the order of the banks
     };
 
     struct binding {
@@ -805,6 +929,24 @@ struct llama_moe_cache::impl {
     // views used by copy_experts
     ggml_context_ptr ctx_views;
 
+    // the cache device that holds the buffer of the tensor, nullptr if none of them does
+    static ggml_backend_dev_t cache_dev_of(const ggml_tensor * t, const std::vector<device> & devices) {
+        const ggml_tensor * base = t;
+        while (base->view_src != nullptr) {
+            base = base->view_src;
+        }
+        if (base->buffer == nullptr) {
+            return nullptr;
+        }
+        const ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(base->buffer));
+        for (const device & d : devices) {
+            if (ggml_backend_get_device(d.backend) == dev) {
+                return dev;
+            }
+        }
+        return nullptr;
+    }
+
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
         for (size_t i = 0; i < backends.size(); ++i) {
@@ -825,13 +967,52 @@ struct llama_moe_cache::impl {
             throw std::runtime_error("MoE cache requires a MoE model");
         }
 
-        // only cache layers that keep all of their experts in host memory, on the device the layer is assigned to
+        // classify the layers: cache the ones whose experts are all in host memory, or all resident on one GPU other
+        // than the device of the layer, whose fills are then read from the model files, see moe_cache_reader
+        // experts on the device of the layer itself are not cached: filling the cache from the files would only add reads
+        const bool files_usable = llama_moe_cache_files_usable(model);
+        std::vector<int8_t> place(model.layers.size(), 0); // 0: not cached, 1: host experts, 2: experts on another device
+        bool any_xdev = false;
         for (size_t il = 0; il < model.layers.size(); ++il) {
             std::vector<llama_moe_cache_scales> scales;
-            auto experts = llama_moe_cache_layer_experts(model.layers[il], &model.w_scales, &scales);
-            if (experts.empty() || !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight)) {
+            std::vector<ggml_tensor *> experts = llama_moe_cache_layer_experts(model.layers[il], &model.w_scales, &scales);
+            if (experts.empty()) {
                 continue;
             }
+            if (std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight)) {
+                place[il] = 1;
+            } else if (files_usable) {
+                // all the experts on one GPU that is not the device of the layer and is cached by the MoE cache
+                ggml_backend_dev_t dev_exp = nullptr;
+                bool one = true;
+                for (const ggml_tensor * t : experts) {
+                    const ggml_backend_dev_t d = cache_dev_of(t, devices);
+                    if (d == nullptr || d == model.dev_layer(il) || (dev_exp != nullptr && d != dev_exp)) {
+                        one = false;
+                        break;
+                    }
+                    dev_exp = d;
+                }
+                if (one && dev_exp != nullptr) {
+                    place[il] = 2;
+                    any_xdev = true;
+                }
+            }
+            if (place[il] != 0) {
+                const auto it_dev = std::find_if(devices.begin(), devices.end(), [&](const device & d) { return ggml_backend_get_device(d.backend) == model.dev_layer(il); });
+                if (it_dev == devices.end()) {
+                    place[il] = 0; // the device of the layer does not cache
+                }
+            }
+        }
+
+        for (size_t il = 0; il < model.layers.size(); ++il) {
+            if (place[il] == 0) {
+                continue;
+            }
+            std::vector<llama_moe_cache_scales> scales;
+            std::vector<ggml_tensor *> experts = llama_moe_cache_layer_experts(model.layers[il], &model.w_scales, &scales);
+            layers[il].host_experts = place[il] == 1;
             std::vector<std::array<int64_t, LLAMA_MOE_CACHE_SCALE_COUNT>> scale_rows(experts.size(), { 0, 0 });
             size_t n_scalar = 0;
             for (size_t ip = 0; ip < experts.size(); ++ip) {
@@ -850,9 +1031,6 @@ struct llama_moe_cache::impl {
                 }
             }
             const auto it_dev = std::find_if(devices.begin(), devices.end(), [&](const device & d) { return ggml_backend_get_device(d.backend) == model.dev_layer(il); });
-            if (it_dev == devices.end()) {
-                continue;
-            }
             const int32_t id = (int32_t) (it_dev - devices.begin());
             auto it = std::find_if(groups.begin(), groups.end(), [&](const group & g) { return g.id == id && llama_moe_cache_same_layout(g.ref, experts) && g.scale_rows == scale_rows; });
             if (it == groups.end()) {
@@ -871,8 +1049,97 @@ struct llama_moe_cache::impl {
             }
         }
         if (groups.empty()) {
-            LLAMA_LOG_WARN("%s: no layer has all of its experts in host memory, MoE cache is disabled\n", __func__);
+            LLAMA_LOG_WARN("%s: no layer has cacheable experts, MoE cache is disabled\n", __func__);
             return;
+        }
+
+        // the fills of the layers whose experts live on another device can only come from the model files, and so do
+        // the fills of experts that live outside the mappings: a mapping elsewhere in the model, e.g. a lazily loaded
+        // tensor, does not put them in the page cache; under mmap the page cache serves most of the misses, and
+        // reading through it stays faster close to the RAM limit, hence the pressure rule
+        // LLAMA_MOE_CACHE_DIRECT_IO=0/1 turns the direct I/O off/on
+        size_t mapped = 0; // bytes of the cached experts inside the mappings
+        {
+            const auto mappings = model.get_mappings();
+            for (const group & g : groups) {
+                for (int32_t il : g.layers) {
+                    for (const ggml_tensor * t : llama_moe_cache_layer_experts(model.layers[il])) {
+                        const uint8_t * data = llama_moe_cache_host_ptr(t);
+                        if (data == nullptr) {
+                            continue;
+                        }
+                        for (const auto & m : mappings) {
+                            if (data >= (const uint8_t *) m.addr && data + ggml_nbytes(t) <= (const uint8_t *) m.addr + m.size) {
+                                mapped += ggml_nbytes(t);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        const char * env_direct_io = getenv("LLAMA_MOE_CACHE_DIRECT_IO");
+        const size_t mem_avail     = mapped > 0 ? llama_moe_cache_mem_available() : 0;
+        bool want_reader = mem_avail > 0 && (double) mapped > 1.2*(double) mem_avail;
+        if (mapped == 0) {
+            // no cached expert lives in a mapping, nothing serves the misses but a read of the model files
+            want_reader = true;
+        }
+        if (any_xdev) {
+            want_reader = true;
+        }
+        if (env_direct_io != nullptr && *env_direct_io != '\0') {
+            want_reader = atoi(env_direct_io) != 0;
+        }
+        if (mapped > 0 && !no_alloc) {
+            LLAMA_LOG_INFO("%s: %.2f GiB of mmap'd host experts, %.2f GiB of memory available, direct I/O %s%s\n", __func__,
+                mapped/1024.0/1024.0/1024.0, mem_avail/1024.0/1024.0/1024.0, want_reader ? "on" : "off",
+                env_direct_io != nullptr && *env_direct_io != '\0' ? " (LLAMA_MOE_CACHE_DIRECT_IO)" : "");
+        }
+        if (want_reader && !no_alloc && !model.get_files().empty()) {
+            std::vector<ggml_backend_t> cache_backends;
+            for (const device & d : devices) {
+                if (d.host_bytes > 0) {
+                    cache_backends.push_back(d.backend);
+                }
+            }
+            reader = std::make_unique<moe_cache_reader>(model, cache_backends);
+            if (reader->stages.empty()) {
+                reader.reset();
+            }
+        }
+
+        // without the reader the experts on another device have no source to be filled from: do not cache them
+        if (!reader && !no_alloc && any_xdev) {
+            std::vector<group> kept_groups;
+            for (group & g : groups) {
+                std::vector<int32_t> kept;
+                size_t dropped = 0;
+                for (int32_t il : g.layers) {
+                    if (place[il] == 1) {
+                        kept.push_back(il);
+                        continue;
+                    }
+                    std::vector<llama_moe_cache_scales> scales;
+                    const std::vector<ggml_tensor *> experts = llama_moe_cache_layer_experts(model.layers[il], &model.w_scales, &scales);
+                    for (size_t ip = 0; ip < experts.size(); ++ip) {
+                        dropped += ggml_nbytes(experts[ip]) + (g.scale_rows[ip][0] + g.scale_rows[ip][1])*experts[ip]->ne[2]*sizeof(float);
+                    }
+                }
+                g.host_bytes         -= dropped;
+                devices[g.id].host_bytes -= dropped;
+                if (kept.empty()) {
+                    continue; // the whole group held experts on another device
+                }
+                g.layers = kept;
+                g.ref    = llama_moe_cache_layer_experts(model.layers[kept.front()]);
+                kept_groups.push_back(std::move(g));
+            }
+            groups = std::move(kept_groups);
+            if (groups.empty()) {
+                LLAMA_LOG_WARN("%s: no model file can source the cache fills, MoE cache is disabled\n", __func__);
+                return;
+            }
         }
 
         // with misses on the CPU, the n_zero slots after the cached ones stay zero: the device computes these misses as zero
@@ -893,7 +1160,7 @@ struct llama_moe_cache::impl {
             return res;
         };
 
-        // the budget is split among the devices with host experts like the layers, by the tensor split or by default by free memory
+        // the budget is split among the devices that cache experts like the layers, by the tensor split or by default by free memory
         const float * tensor_split = model.tensor_split();
         const bool split_by_free = tensor_split == nullptr ||
             std::all_of(tensor_split, tensor_split + model.n_devices(), [](float x) { return x == 0.0f; });
@@ -1012,6 +1279,17 @@ struct llama_moe_cache::impl {
                 l.experts = llama_moe_cache_layer_experts(model.layers[il], &model.w_scales, &scales);
                 l.scales.resize(l.experts.size());
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    // where the bytes of the expert come from: the model file when it can be read, else their host address
+                    layer::expert_src es = {};
+                    es.ptr = llama_moe_cache_host_ptr(l.experts[ip]);
+                    const llama_model::tensor_location * loc = model.get_tensor_location(l.experts[ip]);
+                    if (loc != nullptr && loc->idx < model.get_files().size()) {
+                        es.file_idx = loc->idx;
+                        es.file_offs = loc->offs;
+                    }
+                    l.sources.push_back(es);
+                }
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     ggml_tensor * bank   = g.banks[ip];
                     ggml_tensor * cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots + n_zero, bank->nb[1], bank->nb[2], 0);
                     ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
@@ -1106,54 +1384,12 @@ struct llama_moe_cache::impl {
         }
         ggml_backend_buffer_set_usage(buf_host.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
-        // when the mmap'd experts do not fit in the page cache, read the uploaded experts with direct I/O
-        // close to the limit the page cache still serves most of the misses after the first batches, so mmap stays faster in decode
-        // LLAMA_MOE_CACHE_DIRECT_IO=0/1 turns it off/on
-        size_t mapped = 0;
-        {
-            const auto mappings = model.get_mappings();
-            for (const layer & l : layers) {
-                for (const ggml_tensor * t : l.experts) {
-                    const uint8_t * data = (const uint8_t *) t->data;
-                    for (const auto & m : mappings) {
-                        if (data >= (const uint8_t *) m.addr && data + ggml_nbytes(t) <= (const uint8_t *) m.addr + m.size) {
-                            mapped += ggml_nbytes(t);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        const char * env_direct_io = getenv("LLAMA_MOE_CACHE_DIRECT_IO");
-        const size_t mem_avail     = mapped > 0 ? llama_moe_cache_mem_available() : 0;
-        bool direct_io = mem_avail > 0 && (double) mapped > 1.2*(double) mem_avail;
-        if (env_direct_io != nullptr && *env_direct_io != '\0') {
-            direct_io = atoi(env_direct_io) != 0;
-        }
-        if (mapped > 0 && !no_alloc) {
-            LLAMA_LOG_INFO("%s: %.2f GiB of mmap'd host experts, %.2f GiB of memory available, direct I/O %s%s\n", __func__,
-                mapped/1024.0/1024.0/1024.0, mem_avail/1024.0/1024.0/1024.0, direct_io ? "on" : "off",
-                env_direct_io != nullptr && *env_direct_io != '\0' ? " (LLAMA_MOE_CACHE_DIRECT_IO)" : "");
-        }
-        if (direct_io && mapped > 0 && !no_alloc) {
-            std::vector<ggml_backend_t> cache_backends;
-            for (const device & d : devices) {
-                if (d.host_bytes > 0) {
-                    cache_backends.push_back(d.backend);
-                }
-            }
-            reader = std::make_unique<moe_cache_reader>(model, cache_backends);
-            if (reader->stages.empty()) {
-                reader.reset();
-            }
-        }
-
         for (size_t id = 0; id < devices.size(); ++id) {
             const device & d = devices[id];
             if (d.host_bytes == 0) {
                 continue;
             }
-            LLAMA_LOG_INFO("%s: %10s MoE cache size = %8.2f MiB for %.2f MiB of host experts, %.0f%% of the misses on the CPU\n", __func__,
+            LLAMA_LOG_INFO("%s: %10s MoE cache size = %8.2f MiB for %.2f MiB of cached experts, %.0f%% of the misses on the CPU\n", __func__,
                 ggml_backend_buft_name(d.buft), d.buf_size/1024.0/1024.0, d.host_bytes/1024.0/1024.0, 100.0*cpu_share);
             for (const group & g : groups) {
                 if (g.id == (int32_t) id) {
@@ -1310,6 +1546,10 @@ struct llama_moe_cache::impl {
 
         GGML_ASSERT(backend == devices[g.id].backend);
 
+        // the scheduler drains the backend before running this callback, so the fills queued by the earlier callbacks
+        // are done: their slots are no longer filling and can be chosen as victims again
+        std::fill(g.lru.filling.begin(), g.lru.filling.end(), 0);
+
         // the get_rows that looks up the slots of the selected experts
         const int n_nodes = ggml_graph_n_nodes(graph);
         const ggml_tensor * lookup = nullptr;
@@ -1375,15 +1615,17 @@ struct llama_moe_cache::impl {
             const ggml_tensor * w    = l.experts[ip];
             ggml_tensor       * bank = g.banks[ip];
             const size_t expert_size = w->nb[2];
+            const layer::expert_src & es = l.sources[ip];
             for (size_t i = 0; i < fills.size();) {
                 size_t n = 1;
                 while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
                     n++;
                 }
-                const uint8_t * src = (const uint8_t *) w->data + fills[i].expert*expert_size;
+                const uint8_t * src = es.ptr != nullptr ? es.ptr + fills[i].expert*expert_size : nullptr;
                 if (reader) {
-                    uploads.push_back({ bank, fills[i].slot*expert_size, src, n*expert_size });
+                    uploads.push_back({ bank, fills[i].slot*expert_size, src, n*expert_size, es.file_idx, es.file_offs + fills[i].expert*expert_size });
                 } else {
+                    GGML_ASSERT(src != nullptr); // the layers cached without a reader keep their experts in host memory
                     ggml_backend_tensor_set_async(backend, bank, src, fills[i].slot*expert_size, n*expert_size);
                 }
                 bytes += n*expert_size;
@@ -1436,6 +1678,10 @@ struct llama_moe_cache::impl {
     }
 };
 
+size_t llama_moe_cache_file_fill_bytes() {
+    return g_moe_cache_file_fill_bytes.load(std::memory_order_relaxed);
+}
+
 llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
     pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share)) {
 }
@@ -1450,8 +1696,9 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     const int32_t il = layer.il;
     ggml_context * ctx0 = g.ctx0;
 
-    // part of the misses may be computed from the host experts, but not with weights before the FFN, LoRAs or rotated experts
-    bool cpu_part = !layer.weight_before_ffn && g.loras->empty();
+    // part of the misses may be computed from the host experts, which the experts on another device are not,
+    // nor with weights before the FFN, LoRAs or rotated experts
+    bool cpu_part = pimpl->layers[il].host_experts && !layer.weight_before_ffn && g.loras->empty();
     for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
         cpu_part = cpu_part && !(w != nullptr && g.hdmd != nullptr && g.hdmd->rot.count(w) > 0);
     }
@@ -1540,7 +1787,13 @@ bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, s
     if (!pimpl->reader) {
         return false;
     }
-    pimpl->uploads.push_back({ dst, offset, (const uint8_t *) w->data + offset, size });
+    const auto it = pimpl->bindings.find(w);
+    if (it == pimpl->bindings.end()) {
+        return false;
+    }
+    const impl::layer & l = pimpl->layers[it->second.il];
+    const impl::layer::expert_src & es = l.sources[it->second.ip];
+    pimpl->uploads.push_back({ dst, offset, es.ptr, size, es.file_idx, es.file_offs + offset });
     return true;
 }
 

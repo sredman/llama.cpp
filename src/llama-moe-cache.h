@@ -2,6 +2,7 @@
 
 #include "ggml-backend.h"
 
+#include <cstddef>
 #include <map>
 #include <memory>
 #include <vector>
@@ -85,3 +86,6 @@ private:
 };
 
 using llama_moe_cache_ptr = std::unique_ptr<llama_moe_cache>;
+
+// the total bytes of MoE cache fills read from the model files with direct I/O since startup, see moe_cache_reader
+size_t llama_moe_cache_file_fill_bytes();
