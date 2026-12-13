@@ -1441,6 +1441,19 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             buft = ggml_backend_dev_buffer_type(cpu_dev);
         }
 
+        // the RAM tier leaves the routed experts unread: their bytes never land in the buffer, and a pinned host
+        // buffer would keep gigabytes of empty memory resident - give them ordinary host memory instead
+        if (moe_ram_size > 0 && use_direct_io && buft_dev && llm_is_routed_exps_weight(tn.str())) {
+            const auto dev_type = ggml_backend_dev_type(buft_dev);
+            if ((dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) &&
+                    buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
+                auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+                if (cpu_dev) {
+                    buft = ggml_backend_dev_buffer_type(cpu_dev);
+                }
+            }
+        }
+
         if (buft != buft_list->front().second) {
             if (n_tensors_moved == 0) {
                 first_tensor_moved_name = t_meta->name;
