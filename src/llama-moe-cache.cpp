@@ -1053,10 +1053,10 @@ struct llama_moe_cache::impl {
             return;
         }
 
-        // the fills of the layers whose experts live on another device can only come from the model files, and so do
-        // the fills of experts that live outside the mappings: a mapping elsewhere in the model, e.g. a lazily loaded
-        // tensor, does not put them in the page cache; under mmap the page cache serves most of the misses, and
-        // reading through it stays faster close to the RAM limit, hence the pressure rule
+        // the fills of the layers whose experts live on another device can only come from the model files; under mmap
+        // the page cache serves most of the misses, and reading through it stays faster close to the RAM limit, hence
+        // the pressure rule; a load without mappings (--load-mode dio) keeps the experts in host memory, so the
+        // pinned host fill path serves the misses there instead
         // LLAMA_MOE_CACHE_DIRECT_IO=0/1 turns the direct I/O off/on
         size_t mapped = 0; // bytes of the cached experts inside the mappings
         {
@@ -1080,18 +1080,14 @@ struct llama_moe_cache::impl {
         }
         const char * env_direct_io = getenv("LLAMA_MOE_CACHE_DIRECT_IO");
         const size_t mem_avail     = mapped > 0 ? llama_moe_cache_mem_available() : 0;
-        bool want_reader = mem_avail > 0 && (double) mapped > 1.2*(double) mem_avail;
-        if (mapped == 0) {
-            // no cached expert lives in a mapping, nothing serves the misses but a read of the model files
-            want_reader = true;
-        }
-        if (any_xdev) {
-            want_reader = true;
-        }
+        // the reader is needed when an expert has no host copy to fall back on, or when the mmap'd experts exceed the
+        // page cache; it is never forced on merely because the mappings are absent, a dio load keeps the experts in
+        // host memory where the pinned fill path serves the misses at the speed of the link
+        bool want_reader = any_xdev || (mapped > 0 && mem_avail > 0 && (double) mapped > 1.2*(double) mem_avail);
         if (env_direct_io != nullptr && *env_direct_io != '\0') {
             want_reader = atoi(env_direct_io) != 0;
         }
-        if (mapped > 0 && !no_alloc) {
+        if (!no_alloc) {
             LLAMA_LOG_INFO("%s: %.2f GiB of mmap'd host experts, %.2f GiB of memory available, direct I/O %s%s\n", __func__,
                 mapped/1024.0/1024.0/1024.0, mem_avail/1024.0/1024.0/1024.0, want_reader ? "on" : "off",
                 env_direct_io != nullptr && *env_direct_io != '\0' ? " (LLAMA_MOE_CACHE_DIRECT_IO)" : "");
