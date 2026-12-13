@@ -1074,6 +1074,8 @@ struct llama_moe_cache::impl {
     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
     int32_t  n_zero    = 0; // zero slots per group
 
+    size_t ram_size = 0; // budget of the RAM tier bounding the host-resident experts, 0 = they stay fully resident
+
     std::unique_ptr<moe_cache_reader> reader;
     std::vector<moe_cache_reader::range> uploads;
     moe_cache_pins pins;
@@ -1122,9 +1124,12 @@ struct llama_moe_cache::impl {
 
     int32_t n_layer_main = 0; // without the nextn layers
 
-    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
+    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t ram_size) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
-            n_layer_main((int32_t) model.hparams.n_layer()) {
+            n_layer_main((int32_t) model.hparams.n_layer()), ram_size(ram_size) {
+        if (ram_size > 0 && cpu_share > 0.0f) {
+            throw std::runtime_error("MoE cache: the RAM tier does not support computing the misses on the CPU, they are streamed from the RAM tier instead (moe_cache_cpu_share)");
+        }
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -2385,8 +2390,8 @@ struct llama_moe_cache::impl {
     }
 };
 
-llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
-    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share)) {
+llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t ram_size) :
+    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, ram_size)) {
 }
 
 llama_moe_cache::~llama_moe_cache() = default;

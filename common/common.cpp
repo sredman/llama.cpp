@@ -1694,10 +1694,6 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
 }
 
 struct llama_model_params common_model_params_to_llama(common_params & params) {
-    if (params.cpu_moe_cache_size > 0 && params.load_mode != LLAMA_LOAD_MODE_DIRECT_IO) {
-        throw std::invalid_argument("--cpu-moe-cache-size requires --load-mode dio");
-    }
-
     auto mparams = llama_model_default_params();
 
     if (!params.devices.empty()) {
@@ -1788,6 +1784,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.moe_cache_ram_size  = params.cpu_moe_cache_size;
 
     return cparams;
 }

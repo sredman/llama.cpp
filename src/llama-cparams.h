@@ -60,6 +60,7 @@ struct llama_cparams {
 
     size_t moe_cache_size;
     float  moe_cache_cpu_share;
+    size_t moe_cache_ram_size;  // RAM cache bounding the host-resident experts, the rest live only in the model files, requires direct I/O, 0 = disabled
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host

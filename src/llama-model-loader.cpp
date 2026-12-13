@@ -1443,7 +1443,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         // the RAM tier leaves the routed experts unread: their bytes never land in the buffer, and a pinned host
         // buffer would keep gigabytes of empty memory resident - give them ordinary host memory instead
-        if (moe_ram_size > 0 && use_direct_io && buft_dev && llm_is_routed_exps_weight(tn.str())) {
+        if (moe_ram_size > 0 && !use_mmap && buft_dev && llm_is_routed_exps_weight(tn.str())) {
             const auto dev_type = ggml_backend_dev_type(buft_dev);
             if ((dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) &&
                     buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
@@ -1945,7 +1945,7 @@ bool llama_model_loader::load_all_data(
             const auto & file = files.at(weight->idx);
 
             if (ggml_backend_buffer_is_host(cur->buffer)) {
-                if (moe_ram_size > 0 && use_direct_io && llm_is_routed_exps_weight(ggml_get_name(cur))) {
+                if (moe_ram_size > 0 && !use_mmap && llm_is_routed_exps_weight(ggml_get_name(cur))) {
                     // the RAM tier owns these bytes: they are streamed from the model files when used,
                     // never loaded up front, so the host residency stays within the budget
                     if (moe_skipped_experts.empty()) {
