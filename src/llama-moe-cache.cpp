@@ -1739,8 +1739,12 @@ struct llama_moe_cache::impl {
             const moe_ram_store::group & rg = ram->groups[ram->group_of(key)];
             ram_dst = ram_arena + rg.base + (size_t) rs*rg.expert_bytes + ram_prefix_of(g, b.ip);
             ram_key = key;
-            ram_fill_count[key] = 0;
-            ram_fill_need[key]  = (uint8_t) l.experts.size();
+            // only a fresh fill starts the count: the other tensors of the same expert reserve the held slot
+            // idempotently and must not restart it, or the slot never reaches its need and stays pending
+            if (st == moe_ram_store::state_empty) {
+                ram_fill_count[key] = 0;
+                ram_fill_need[key]  = (uint8_t) l.experts.size();
+            }
         }
         uploads.push_back({ dst, dst_offs, nullptr, expert_size, es.file_idx, es.file_offs + (size_t) e*expert_size, ram_dst, ram_key });
         ram_file_bytes += expert_size;
@@ -1846,6 +1850,14 @@ struct llama_moe_cache::impl {
 
         // the copies in flight on the streams are done now: the RAM tier can serve the experts they completed
         drain_ram();
+
+        // a file fill queued by an earlier callback completes here too, so the fill sources below never see a
+        // pending slot whose bytes are already staged for the arena
+        if (!uploads.empty() && reader != nullptr) {
+            reader->upload(backend, uploads);
+            finish_ram_uploads();
+            uploads.clear();
+        }
 
         if (trace != nullptr) {
             write_trace(il, n_used);
