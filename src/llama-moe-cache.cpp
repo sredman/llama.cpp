@@ -999,8 +999,11 @@ struct llama_moe_cache::impl {
         if (ram_size > 0 && cpu_share > 0.0f) {
             throw std::runtime_error("MoE cache: the RAM tier does not support computing the misses on the CPU, they are streamed from the RAM tier instead (moe_cache_cpu_share)");
         }
-        if (ram_size > 0 && !model.get_mappings().empty()) {
-            throw std::runtime_error("MoE cache: the RAM tier requires --load-mode dio, the experts would stay in the mappings");
+        // the loader leaves the routed experts to the tier only under direct I/O, without it they are loaded into
+        // host memory up front and the tier would duplicate them; lazy or prefetched non-expert tensors may still
+        // be mapped under direct I/O, so the mappings are not a usable signal here
+        if (ram_size > 0 && !no_alloc && model.hparams.n_expert > 0 && model.moe_skipped_experts().empty()) {
+            throw std::runtime_error("MoE cache: the RAM tier requires --load-mode dio, the routed experts were not left to it by the loader");
         }
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
@@ -1208,7 +1211,9 @@ struct llama_moe_cache::impl {
 
         // the RAM tier mirrors the groups of the device cache: one store group per device group, a slot holding
         // one expert across the expert tensors of the group, the budget split by their expert bytes
-        if (ram_size > 0 && !groups.empty()) {
+        // the measurement contexts (no_alloc) never serve experts, they only size the allocations: the tier stays
+        // unallocated there instead of failing the fit
+        if (ram_size > 0 && !groups.empty() && !no_alloc) {
             std::vector<moe_ram_store::group_spec> specs;
             for (const group & g : groups) {
                 size_t expert_bytes = 0;
