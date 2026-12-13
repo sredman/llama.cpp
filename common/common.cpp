@@ -1743,6 +1743,10 @@ struct llama_model * common_model_load(const std::vector<std::string> & paths, c
 }
 
 struct llama_context_params common_context_params_to_llama(const common_params & params) {
+    if (params.cpu_moe_cache_size > 0 && params.load_mode != LLAMA_LOAD_MODE_DIRECT_IO) {
+        throw std::invalid_argument("--cpu-moe-cache-size requires --load-mode dio");
+    }
+
     auto cparams = llama_context_default_params();
 
     cparams.n_ctx             = params.n_ctx;
@@ -1780,6 +1784,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.moe_cache_ram_size  = params.cpu_moe_cache_size;
 
     return cparams;
 }

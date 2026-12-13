@@ -2782,6 +2782,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
     add_opt(common_arg(
+        {"--cpu-moe-cache-size"}, "N",
+        "size in MiB of the RAM cache tier for the MoE experts: it bounds how many of them stay resident in memory, the rest live only in the model files and are streamed when used, requires --load-mode dio (default: 0, disabled)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.cpu_moe_cache_size = (size_t) value*1024*1024;
+        }
+    ).set_env("LLAMA_ARG_CPU_MOE_CACHE_SIZE"));
+    add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
         "(dense models; for MoE expert weights use --n-cpu-moe)",
