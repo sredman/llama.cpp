@@ -546,7 +546,8 @@ llama_model_loader::llama_model_loader(
         bool no_alloc,
         bool load_mtp,
         const llama_model_kv_override * param_overrides_p,
-        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p)
+        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p,
+        size_t moe_ram_size_p)
         : metadata(meta), set_tensor_data(set_tensor_data), set_tensor_data_ud(set_tensor_data_ud) {
     int trace = 0;
     if (getenv("LLAMA_TRACE")) {
@@ -563,6 +564,7 @@ llama_model_loader::llama_model_loader(
 
     this->use_mmap      = load_mode == LLAMA_LOAD_MODE_MMAP || load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK || load_mode == LLAMA_LOAD_MODE_AUTO;
     this->use_direct_io = load_mode == LLAMA_LOAD_MODE_DIRECT_IO;
+    this->moe_ram_size  = moe_ram_size_p;
 
     if (!fname.empty()) {
         // Load the main GGUF
@@ -1161,6 +1163,13 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
 }
 
 // find the first buffer type in the list that can use the tensor
+// the routed expert weight tensors, the family --cpu-moe keeps in host memory, mirroring LLM_FFN_EXPS_REGEX
+// in common; anchored at the end so the weight scales, which stay resident, are not caught
+static bool llm_is_routed_exps_weight(const std::string & name) {
+    static const std::regex re(R"(\.ffn_(up|down|gate|gate_up)_(ch|)exps\.weight$)");
+    return std::regex_search(name, re);
+}
+
 static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hparams, ggml_tensor * tensor, const ggml_tensor * scale_meta, ggml_op op, const buft_list_t * buft_list) {
     GGML_ASSERT(!buft_list->empty());
     for (const auto & cur : *buft_list) {
@@ -1921,12 +1930,21 @@ bool llama_model_loader::load_all_data(
             const auto & file = files.at(weight->idx);
 
             if (ggml_backend_buffer_is_host(cur->buffer)) {
-                file->seek(weight->offs, SEEK_SET);
-                file->read_raw(cur->data, n_size);
-                if (check_tensors) {
-                    validation_result.emplace_back(std::async(std::launch::async, [cur, n_size] {
-                        return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));
-                    }));
+                if (moe_ram_size > 0 && use_direct_io && llm_is_routed_exps_weight(ggml_get_name(cur))) {
+                    // the RAM tier owns these bytes: they are streamed from the model files when used,
+                    // never loaded up front, so the host residency stays within the budget
+                    if (moe_skipped_experts.empty()) {
+                        LLAMA_LOG_INFO("%s: the MoE RAM tier (%zu MiB) will stream the routed experts from the model files\n", __func__, moe_ram_size/(1024*1024));
+                    }
+                    moe_skipped_experts.insert(ggml_get_name(cur));
+                } else {
+                    file->seek(weight->offs, SEEK_SET);
+                    file->read_raw(cur->data, n_size);
+                    if (check_tensors) {
+                        validation_result.emplace_back(std::async(std::launch::async, [cur, n_size] {
+                            return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));
+                        }));
+                    }
                 }
             } else {
                 // If upload_backend is valid load the tensor in chunks to pinned memory and upload the buffers asynchronously to the GPU.

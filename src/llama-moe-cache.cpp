@@ -1009,6 +1009,14 @@ struct llama_moe_cache::impl {
                     place[il] = 0; // the device of the layer does not cache
                 }
             }
+            if (place[il] != 1) {
+                // the loader leaves the bytes of a skipped expert to the RAM tier, which only runs for cached layers
+                for (const ggml_tensor * t : experts) {
+                    if (model.moe_skipped_experts().count(ggml_get_name(t)) != 0) {
+                        throw std::runtime_error(format("MoE cache: the layer %zu has experts whose data was left to the RAM tier, but the layer is not cached, their bytes would never be streamed", il));
+                    }
+                }
+            }
         }
 
         for (size_t il = 0; il < model.layers.size(); ++il) {

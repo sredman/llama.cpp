@@ -1016,6 +1016,10 @@ struct llama_model {
     };
     const tensor_location * get_tensor_location(const ggml_tensor * t) const;
 
+    // names of the routed expert tensors whose data the MoE RAM tier was left to stream at load time,
+    // empty when the model loaded them into host memory; see moe_cache_ram_size
+    const std::unordered_set<std::string> & moe_skipped_experts() const;
+
     // for quantize-stats only
     std::vector<std::pair<std::string, struct ggml_tensor *>> tensors_by_name;
 
