@@ -1491,6 +1491,9 @@ struct llama_model::impl {
     std::vector<llama_model::file_info> file_infos;
     std::unordered_map<std::string, llama_model::tensor_location> tensor_locations;
 
+    // names of the routed expert tensors whose data the MoE RAM tier was left to stream at load time, empty when none
+    std::unordered_set<std::string> moe_skipped_experts;
+
     // objects representing data potentially being locked in memory
     llama_mlocks mlock_bufs;
     llama_mlocks mlock_mmaps;
@@ -2194,6 +2197,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     for (const auto & f : ml.files) {
         pimpl->file_infos.push_back({ f->path(), f->size() });
     }
+    pimpl->moe_skipped_experts = ml.moe_skipped_experts;
 
     if (use_mmap_buffer) {
         for (size_t idx = 0; idx < ml.mappings.size(); idx++) {
@@ -2669,6 +2673,10 @@ const std::vector<llama_model::file_info> & llama_model::get_files() const {
 const llama_model::tensor_location * llama_model::get_tensor_location(const ggml_tensor * t) const {
     const auto it = pimpl->tensor_locations.find(ggml_get_name(t));
     return it != pimpl->tensor_locations.end() ? &it->second : nullptr;
+}
+
+const std::unordered_set<std::string> & llama_model::moe_skipped_experts() const {
+    return pimpl->moe_skipped_experts;
 }
 
 bool llama_model::no_alloc() const {
@@ -3742,6 +3750,7 @@ llama_model_params llama_model_default_params() {
         /*.split_mode                  =*/ LLAMA_SPLIT_MODE_LAYER,
         /*.load_mode                   =*/ LLAMA_LOAD_MODE_AUTO,
         /*.lazy_mode                   =*/ LLAMA_LAZY_MODE_AUTO,
+        /*.moe_cache_ram_size          =*/ 0,
         /*.main_gpu                    =*/ 0,
         /*.tensor_split                =*/ nullptr,
         /*.progress_callback           =*/ nullptr,

@@ -342,6 +342,10 @@ extern "C" {
 
         enum llama_lazy_mode lazy_mode; // on-demand reading of tensors marked by the arch
 
+        // bounds the RAM cache tier of the MoE experts kept in host memory: their data is not loaded up
+        // front, the cache streams it from the model files as needed. Requires load_mode dio, 0 = disabled [EXPERIMENTAL]
+        size_t moe_cache_ram_size;
+
         // the GPU that is used for the entire model when split_mode is LLAMA_SPLIT_MODE_NONE
         int32_t main_gpu;
 

@@ -1154,6 +1154,12 @@ struct llama_moe_cache::impl {
             std::vector<llama_moe_cache_scales> scales;
             auto experts = llama_moe_cache_layer_experts(model.layers[il], &model.w_scales, &scales);
             if (experts.empty() || !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_cpu_weight)) {
+                // the loader leaves the bytes of a skipped expert to the RAM tier, which only runs for cached layers
+                for (const ggml_tensor * t : experts) {
+                    if (model.moe_skipped_experts().count(ggml_get_name(t)) != 0) {
+                        throw std::runtime_error(format("MoE cache: the layer %zu has experts whose data was left to the RAM tier, but the layer is not cached, their bytes would never be streamed", il));
+                    }
+                }
                 continue;
             }
             std::vector<std::array<int64_t, LLAMA_MOE_CACHE_SCALE_COUNT>> scale_rows(experts.size(), { 0, 0 });
