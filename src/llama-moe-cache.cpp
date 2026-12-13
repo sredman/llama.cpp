@@ -1,5 +1,7 @@
 #include "llama-moe-cache.h"
 
+#include "llama-moe-cache-ram.h"
+
 #include "llama-graph.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
@@ -202,15 +204,22 @@ struct moe_cache_lru {
         int32_t slot;
     };
 
+    // an expert a plan() evicted from the device cache, the RAM tier downloads it before the slot is refilled
+    struct eviction {
+        int32_t key;  // il*n_expert + e of the evicted expert
+        int32_t slot; // the device slot it vacated
+    };
+
     // give a slot to each expert selected by ids (n_tokens tokens) in layer il
     // n_cpu(n) of the n misses are left to the CPU and read a zero slot on the device, they are not cached
     // a zero slot is used at most once per token, a miss that does not get one is cached instead
     // returns false if the ids select more distinct experts than there are slots
     template <typename F>
     bool plan(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, int32_t n_used, int32_t n_zero, F && n_cpu,
-            std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit) {
+            std::vector<fill> & fills, std::vector<fill> & cpu, std::vector<eviction> & evicted, size_t & n_hit) {
         fills.clear();
         cpu.clear();
+        evicted.clear();
         n_hit = 0;
 
         if (++seen_gen == 0) {
@@ -294,6 +303,7 @@ struct moe_cache_lru {
         for (int32_t e : misses) {
             const int32_t s = victim(il);
             if (key_of[s] >= 0) {
+                evicted.push_back({ key_of[s], s });
                 slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
             } else {
                 n_filled++;
@@ -430,6 +440,8 @@ struct moe_cache_reader {
         size_t          size;
         uint16_t        file_idx;  // index in the model files, no_file when the source is not known to live in one
         size_t          file_offs; // byte offset of the source bytes within the file
+        uint8_t       * ram_dst;   // address in the RAM tier arena the bytes are copied to as well, nullptr when not kept
+        int32_t         ram_key;   // expert of the RAM tier the copy feeds, -1 when there is none
     };
 
     static constexpr uint16_t no_file = UINT16_MAX;
@@ -466,6 +478,8 @@ struct moe_cache_reader {
         const uint8_t * src;
         size_t          skew;   // of src in buf
         size_t          n;      // bytes uploaded
+        uint8_t       * ram_dst; // address in the RAM tier arena the read bytes are copied to as well
+        int32_t         ram_key; // expert of the RAM tier the copy feeds, -1 when there is none
     };
 
     struct slot {
@@ -742,7 +756,8 @@ struct moe_cache_reader {
                 const size_t n      = std::min(size - done, slot_size - skew);
                 const size_t n_read = GGML_PAD(skew + n, f->align);
                 const size_t start  = offs - skew;
-                pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src != nullptr ? r.src + done : nullptr, skew, n });
+                pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src != nullptr ? r.src + done : nullptr, skew, n,
+                                   r.ram_dst != nullptr ? r.ram_dst + done : nullptr, r.ram_key });
                 done += n;
             }
         }
@@ -785,6 +800,10 @@ struct moe_cache_reader {
             }
             if (p.buf != nullptr && state[i] == 1) {
                 ggml_backend_tensor_set_async(backend, p.dst, p.buf + p.skew, p.dst_offs, p.n);
+                if (p.ram_dst != nullptr) {
+                    // the staged bytes are still in the slot, the RAM tier takes them without another PCIe trip
+                    memcpy(p.ram_dst, p.buf + p.skew, p.n);
+                }
                 slot & s = st.slots[(st.next + i) % st.slots.size()];
                 if (s.event) {
                     ggml_backend_event_record(s.event, backend);
@@ -920,6 +939,32 @@ struct llama_moe_cache::impl {
     std::unique_ptr<moe_cache_reader> reader;
     std::vector<moe_cache_reader::range> uploads;
 
+    // the RAM tier: the store of the experts held in host memory between the device cache and the model files,
+    // the arena holding their bytes, pinned when a device offers a host buffer, and the work in flight on the
+    // backend streams. All the mutations of the two tiers happen here, on the thread that runs the callbacks,
+    // at the join points below: the readers and the streams only write buffers and complete copies.
+    std::unique_ptr<moe_ram_store> ram;
+    uint8_t * ram_arena = nullptr;
+    ggml_backend_buffer_ptr ram_buf;               // the arena when it is pinned through a device host buffer
+
+    struct ram_inflight {
+        int32_t key;               // the expert of the RAM tier
+        ggml_backend_t backend;    // the stream the copy was queued on
+        bool download;             // true: a GPU eviction downloads into the RAM tier, false: an upload promotes it
+        ggml_backend_event_t event; // recorded after the copy, freed once it is drained, see ~impl
+    };
+    std::vector<ram_inflight> ram_inflight_items;
+
+    // tensors of an expert already in its RAM slot, for the fills spread over several calls; the slot becomes
+    // active once all the tensors of the group are there
+    std::unordered_map<int32_t, uint8_t> ram_fill_count;
+    std::unordered_map<int32_t, uint8_t> ram_fill_need;
+
+    size_t ram_hits       = 0; // experts served from the RAM tier instead of the model files
+    size_t ram_file_bytes = 0; // bytes streamed from the model files because the RAM tier did not hold the expert
+    size_t ram_evict_bytes = 0; // bytes downloaded from the device cache into the RAM tier on evictions
+    size_t ram_promote_bytes = 0; // bytes uploaded from the RAM tier into the device cache
+
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
     FILE * trace = nullptr;
 
@@ -953,6 +998,9 @@ struct llama_moe_cache::impl {
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)), ram_size(ram_size) {
         if (ram_size > 0 && cpu_share > 0.0f) {
             throw std::runtime_error("MoE cache: the RAM tier does not support computing the misses on the CPU, they are streamed from the RAM tier instead (moe_cache_cpu_share)");
+        }
+        if (ram_size > 0 && !model.get_mappings().empty()) {
+            throw std::runtime_error("MoE cache: the RAM tier requires --load-mode dio, the experts would stay in the mappings");
         }
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
@@ -1100,6 +1148,10 @@ struct llama_moe_cache::impl {
         if (env_direct_io != nullptr && *env_direct_io != '\0') {
             want_reader = atoi(env_direct_io) != 0;
         }
+        if (ram_size > 0) {
+            // the model files are the cold source of the RAM tier, the reader cannot be turned off under it
+            want_reader = true;
+        }
         if (!no_alloc) {
             LLAMA_LOG_INFO("%s: %.2f GiB of mmap'd host experts, %.2f GiB of memory available, direct I/O %s%s\n", __func__,
                 mapped/1024.0/1024.0/1024.0, mem_avail/1024.0/1024.0/1024.0, want_reader ? "on" : "off",
@@ -1116,6 +1168,9 @@ struct llama_moe_cache::impl {
             if (reader->stages.empty()) {
                 reader.reset();
             }
+        }
+        if (ram_size > 0 && !no_alloc && !reader) {
+            throw std::runtime_error("MoE cache: the RAM tier sources its cold experts from the model files, which cannot be read with direct I/O here");
         }
 
         // without the reader the experts on another device have no source to be filled from: do not cache them
@@ -1149,6 +1204,50 @@ struct llama_moe_cache::impl {
                 LLAMA_LOG_WARN("%s: no model file can source the cache fills, MoE cache is disabled\n", __func__);
                 return;
             }
+        }
+
+        // the RAM tier mirrors the groups of the device cache: one store group per device group, a slot holding
+        // one expert across the expert tensors of the group, the budget split by their expert bytes
+        if (ram_size > 0 && !groups.empty()) {
+            std::vector<moe_ram_store::group_spec> specs;
+            for (const group & g : groups) {
+                size_t expert_bytes = 0;
+                for (const ggml_tensor * t : g.ref) {
+                    expert_bytes += t->nb[2];
+                }
+                specs.push_back({ g.layers, expert_bytes });
+            }
+            ram = std::make_unique<moe_ram_store>();
+            ram->init(groups[0].ref[0]->ne[2], (int32_t) model.layers.size(), ram_size, specs);
+
+            if (!no_alloc) {
+                // pinned when a device offers a host buffer, else plain host memory: the copies stay correct,
+                // they are just slower than from a pinned buffer
+                ggml_backend_dev_t dev_pinned = nullptr;
+                for (const device & d : devices) {
+                    if (d.host_bytes > 0) {
+                        dev_pinned = ggml_backend_get_device(d.backend);
+                        break;
+                    }
+                }
+                ggml_backend_buffer_type_t buft_pinned = dev_pinned != nullptr ? ggml_backend_dev_host_buffer_type(dev_pinned) : nullptr;
+                if (buft_pinned != nullptr) {
+                    ram_buf = ggml_backend_buffer_ptr(ggml_backend_buft_alloc_buffer(buft_pinned, ram_size));
+                    ram_arena = ram_buf ? (uint8_t *) ggml_backend_buffer_get_base(ram_buf.get()) : nullptr;
+                }
+                if (ram_arena == nullptr) {
+                    ram_arena = new uint8_t[ram_size]();
+                }
+            }
+            if (ram_arena == nullptr) {
+                throw std::runtime_error(format("MoE cache: failed to allocate the %.2f GiB RAM tier arena", ram_size/1024.0/1024.0/1024.0));
+            }
+            size_t n_slots_ram = 0;
+            for (const moe_ram_store::group & rg : ram->groups) {
+                n_slots_ram += rg.n_slots;
+            }
+            LLAMA_LOG_INFO("%s: MoE RAM tier: %.2f GiB in %zu slots over %zu groups, arena %s\n", __func__,
+                ram_size/1024.0/1024.0/1024.0, n_slots_ram, ram->groups.size(), ram_buf ? "pinned" : "host memory");
         }
 
         // with misses on the CPU, the n_zero slots after the cached ones stay zero: the device computes these misses as zero
@@ -1291,6 +1390,9 @@ struct llama_moe_cache::impl {
                     // where the bytes of the expert come from: the model file when it can be read, else their host address
                     layer::expert_src es = {};
                     es.ptr = llama_moe_cache_host_ptr(l.experts[ip]);
+                    if (model.moe_skipped_experts().count(ggml_get_name(l.experts[ip])) != 0) {
+                        es.ptr = nullptr; // the loader left these bytes to the RAM tier, the host copy holds no data
+                    }
                     const llama_model::tensor_location * loc = model.get_tensor_location(l.experts[ip]);
                     if (loc != nullptr && loc->idx < model.get_files().size()) {
                         es.file_idx = loc->idx;
@@ -1455,6 +1557,19 @@ struct llama_moe_cache::impl {
 
     ~impl() {
         log_stats();
+        // the copies in flight on the streams must be done before the arena goes away; the events belong to the
+        // devices and outlive the backends, see the reader
+        for (ram_inflight & it : ram_inflight_items) {
+            if (it.event != nullptr) {
+                ggml_backend_event_synchronize(it.event);
+                ggml_backend_event_free(it.event);
+            }
+        }
+        ram_inflight_items.clear();
+        if (ram_arena != nullptr && ram_buf == nullptr) {
+            delete[] ram_arena;
+            ram_arena = nullptr;
+        }
         if (trace != nullptr) {
             fclose(trace);
         }
@@ -1508,6 +1623,124 @@ struct llama_moe_cache::impl {
         return it != bindings.end() ? it->second.scales[kind] : nullptr;
     }
 
+    // the prefix of the expert tensor ip within the RAM slot of an expert of the group
+    size_t ram_prefix_of(const group & g, int32_t ip) const {
+        size_t offs = 0;
+        for (int32_t k = 0; k < ip; ++k) {
+            offs += g.ref[k]->nb[2];
+        }
+        return offs;
+    }
+
+    // complete the RAM tier work queued on the backend streams: a copy is done once its stream is drained, which
+    // the caller of the callbacks has arranged for its own backend, the other streams are drained here
+    void drain_ram() {
+        for (const ram_inflight & it : ram_inflight_items) {
+            ggml_backend_synchronize(it.backend);
+        }
+        for (ram_inflight & it : ram_inflight_items) {
+            if (it.download) {
+                ram->activate(it.key);
+            } else {
+                ram->end_promote(it.key);
+            }
+            if (it.event != nullptr) {
+                ggml_backend_event_free(it.event);
+            }
+        }
+        ram_inflight_items.clear();
+    }
+
+    // complete the download of one expert so that the RAM tier can serve it
+    void drain_ram_key(int32_t key) {
+        for (size_t i = 0; i < ram_inflight_items.size(); ++i) {
+            if (ram_inflight_items[i].key == key && ram_inflight_items[i].download) {
+                ggml_backend_synchronize(ram_inflight_items[i].backend);
+                ram->activate(key);
+                if (ram_inflight_items[i].event != nullptr) {
+                    ggml_backend_event_free(ram_inflight_items[i].event);
+                }
+                ram_inflight_items.erase(ram_inflight_items.begin() + (long) i);
+                return;
+            }
+        }
+    }
+
+    // one more tensor of an expert has landed in its RAM slot, the slot becomes active once all of them are there
+    void ram_fill_done(int32_t key) {
+        uint8_t & cnt = ram_fill_count[key];
+        cnt++;
+        const auto it = ram_fill_need.find(key);
+        if (it != ram_fill_need.end() && cnt >= it->second) {
+            ram->activate(key);
+            ram_fill_count.erase(it->first);
+            ram_fill_need.erase(it);
+        }
+    }
+
+    // the ranges carrying a RAM destination have landed in the arena once the upload is done
+    void finish_ram_uploads() {
+        for (const moe_cache_reader::range & r : uploads) {
+            if (r.ram_key >= 0) {
+                ram_fill_done(r.ram_key);
+            }
+        }
+    }
+
+    // copy the run of n cached experts of the binding, starting at the device slot slot0, into dst at expert e
+    int64_t copy_bank_run(ggml_backend_t backend, const group & g, const binding & b, ggml_tensor * dst, int64_t e, int64_t n, int64_t slot0) {
+        ggml_tensor * bank = g.banks[b.ip];
+        ggml_reset(ctx_views.get());
+        ggml_tensor * src_view = ggml_view_3d(ctx_views.get(), bank, bank->ne[0], bank->ne[1], n, bank->nb[1], bank->nb[2], slot0*bank->nb[2]);
+        ggml_tensor * dst_view = ggml_view_3d(ctx_views.get(), dst,  dst->ne[0],  dst->ne[1], n, dst->nb[1],  dst->nb[2],  e*dst->nb[2]);
+        ggml_backend_view_init(src_view);
+        ggml_backend_view_init(dst_view);
+        ggml_backend_tensor_copy_async(backend, backend, src_view, dst_view);
+
+        stats_copy.hits  += n;
+        stats_copy.bytes += ggml_nbytes(src_view);
+
+        return n;
+    }
+
+    // serve one expert of a large batch that the device cache does not hold: from the RAM tier when it holds it,
+    // else from the model files, keeping it in the RAM tier on the way when a slot can be had
+    void serve_expert_from_ram_or_files(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, const binding & b, const group & g, layer & l) {
+        const int32_t key = g.lru.make_key(b.il, (int32_t) e);
+        const size_t expert_size = w->nb[2];
+        const size_t dst_offs = (size_t) e*dst->nb[2];
+
+        const int8_t st = ram->state_of(key);
+        if (st == moe_ram_store::state_pending) {
+            drain_ram_key(key); // complete the eviction download so that the tier can serve the expert
+        }
+        if (ram->state_of(key) == moe_ram_store::state_active) {
+            const moe_ram_store::group & rg = ram->groups[ram->group_of(key)];
+            const uint8_t * src = ram_arena + rg.base + (size_t) ram->slot_of(key)*rg.expert_bytes + ram_prefix_of(g, b.ip);
+            ggml_backend_tensor_set_async(backend, dst, src, dst_offs, expert_size);
+            ram->touch(key);
+            ram_hits++;
+            return;
+        }
+        GGML_ASSERT(st != moe_ram_store::state_promoting); // a promoting expert is cached on the device, plan() set its slot
+
+        // not held: stream it from the model files, keeping it in the RAM tier when a slot can be had
+        const layer::expert_src & es = l.sources[b.ip];
+        GGML_ASSERT(es.file_idx != moe_cache_reader::no_file);
+        uint8_t * ram_dst = nullptr;
+        int32_t   ram_key = -1;
+        const int32_t rs = ram->reserve(key);
+        if (rs >= 0) {
+            const moe_ram_store::group & rg = ram->groups[ram->group_of(key)];
+            ram_dst = ram_arena + rg.base + (size_t) rs*rg.expert_bytes + ram_prefix_of(g, b.ip);
+            ram_key = key;
+            ram_fill_count[key] = 0;
+            ram_fill_need[key]  = (uint8_t) l.experts.size();
+        }
+        uploads.push_back({ dst, dst_offs, nullptr, expert_size, es.file_idx, es.file_offs + (size_t) e*expert_size, ram_dst, ram_key });
+        ram_file_bytes += expert_size;
+    }
+
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
         const auto it = bindings.find(w);
         if (it == bindings.end()) {
@@ -1519,28 +1752,43 @@ struct llama_moe_cache::impl {
             return 0;
         }
 
-        // large batches only read the cache, so the experts used in generation stay in it
         const int32_t * slots = g.lru.slot_map[b.il];
-        if (slots == nullptr || slots[e] >= g.n_slots) {
+        if (slots == nullptr) {
             return 0;
         }
-        int64_t n = 1;
-        while (e + n <= last && slots[e + n] < g.n_slots && slots[e + n] == slots[e] + n) {
-            n++;
+
+        if (ram == nullptr) {
+            // large batches only read the cache, so the experts used in generation stay in it
+            if (slots[e] >= g.n_slots) {
+                return 0;
+            }
+            int64_t n = 1;
+            while (e + n <= last && slots[e + n] < g.n_slots && slots[e + n] == slots[e] + n) {
+                n++;
+            }
+            return copy_bank_run(backend, g, b, dst, e, n, slots[e]);
         }
 
-        ggml_tensor * bank = g.banks[b.ip];
-        ggml_reset(ctx_views.get());
-        ggml_tensor * src_view = ggml_view_3d(ctx_views.get(), bank, bank->ne[0], bank->ne[1], n, bank->nb[1], bank->nb[2], slots[e]*bank->nb[2]);
-        ggml_tensor * dst_view = ggml_view_3d(ctx_views.get(), dst,  dst->ne[0],  dst->ne[1],  n, dst->nb[1],  dst->nb[2],  e*dst->nb[2]);
-        ggml_backend_view_init(src_view);
-        ggml_backend_view_init(dst_view);
-        ggml_backend_tensor_copy_async(backend, backend, src_view, dst_view);
-
-        stats_copy.hits  += n;
-        stats_copy.bytes += ggml_nbytes(src_view);
-
-        return n;
+        // the RAM tier serves the large batches too: the experts the device cache does not hold are streamed from
+        // the RAM tier or the model files, the host copies a generic fallback would read were left to the tier
+        if (!ram_inflight_items.empty()) {
+            drain_ram();
+        }
+        int64_t i = e;
+        while (i <= last) {
+            if (slots[i] < g.n_slots) {
+                int64_t j = i;
+                while (j + 1 <= last && slots[j + 1] < g.n_slots && slots[j + 1] == slots[j] + 1) {
+                    j++;
+                }
+                copy_bank_run(backend, g, b, dst, i, j - i + 1, slots[i]);
+                i = j + 1;
+            } else {
+                serve_expert_from_ram_or_files(backend, w, dst, i, b, g, layers[b.il]);
+                i++;
+            }
+        }
+        return last - e + 1;
     }
 
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
@@ -1591,6 +1839,9 @@ struct llama_moe_cache::impl {
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
         ggml_backend_synchronize(backend);
 
+        // the copies in flight on the streams are done now: the RAM tier can serve the experts they completed
+        drain_ram();
+
         if (trace != nullptr) {
             write_trace(il, n_used);
         }
@@ -1603,7 +1854,8 @@ struct llama_moe_cache::impl {
             return (size_t) (acc >> 16);
         };
         size_t n_hit = 0;
-        if (!g.lru.plan(il, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
+        std::vector<moe_cache_lru::eviction> evicted;
+        if (!g.lru.plan(il, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, evicted, n_hit)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
         if (has_cpu) {
@@ -1618,24 +1870,86 @@ struct llama_moe_cache::impl {
             }
         }
 
-        // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
+        // the experts evicted from the device cache download into the RAM tier ahead of the refills of their
+        // slots on the same stream, so that their bytes leave the banks before the new experts overwrite them
+        if (ram != nullptr) {
+            for (const moe_cache_lru::eviction & ev : evicted) {
+                const int32_t rs = ram->reserve(ev.key);
+                if (rs < 0) {
+                    continue; // nothing can be had right now, the expert is dropped instead of downloaded
+                }
+                const moe_ram_store::group & rg = ram->groups[ram->group_of(ev.key)];
+                size_t ram_offs = rg.base + (size_t) rs*rg.expert_bytes;
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    const size_t expert_size = l.experts[ip]->nb[2];
+                    ggml_backend_tensor_get_async(backend, g.banks[ip], ram_arena + ram_offs, (size_t) ev.slot*expert_size, expert_size);
+                    ram_offs += expert_size;
+                    ram_evict_bytes += expert_size;
+                }
+                ggml_backend_event_t ev_event = ggml_backend_event_new(ggml_backend_get_device(backend));
+                ggml_backend_event_record(ev_event, backend);
+                ram_inflight_items.push_back({ ev.key, backend, true, ev_event });
+            }
+        }
+
+        // the source of each fill: promoted from the RAM tier when it holds the expert, else read from the model
+        // files. The RAM tier is fed by the evictions above and by the large batches, never by these fills: an
+        // expert is never held by both tiers at once
+        struct fill_src {
+            int8_t   kind;     // 0: the model files, 1: promote from the RAM tier
+            int32_t  key;      // expert of the RAM tier, -1 when there is none
+            int32_t  ram_slot; // slot of the expert in the RAM tier, -1 when there is none
+        };
+        std::vector<fill_src> fsrc(fills.size(), { 0, -1, -1 });
+        if (ram != nullptr) {
+            for (size_t i = 0; i < fills.size(); ++i) {
+                const int32_t key = g.lru.make_key(il, fills[i].expert);
+                fsrc[i].key = key;
+                const int8_t st = ram->state_of(key);
+                if (st == moe_ram_store::state_active) {
+                    // the bytes come from the RAM tier, the slot is freed once the upload is done
+                    ram->begin_promote(key);
+                    fsrc[i] = { 1, key, ram->slot_of(key) };
+                } else if (st == moe_ram_store::state_pending || st == moe_ram_store::state_promoting) {
+                    GGML_ABORT("the MoE RAM tier holds an expert whose copy to the device cache is in flight");
+                }
+            }
+        }
+
+        // upload the missing experts: under the RAM tier each fill is uploaded on its own, coalescing consecutive
+        // experts would mix their sources in one range, without it the reads still run in chunks
         size_t bytes = 0;
         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
             const ggml_tensor * w    = l.experts[ip];
             ggml_tensor       * bank = g.banks[ip];
             const size_t expert_size = w->nb[2];
             const layer::expert_src & es = l.sources[ip];
+            const size_t ram_prefix = ram_prefix_of(g, (int32_t) ip);
             for (size_t i = 0; i < fills.size();) {
                 size_t n = 1;
-                while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
-                    n++;
+                if (ram == nullptr) {
+                    while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
+                        n++;
+                    }
                 }
-                const uint8_t * src = es.ptr != nullptr ? es.ptr + fills[i].expert*expert_size : nullptr;
-                if (reader) {
-                    uploads.push_back({ bank, fills[i].slot*expert_size, src, n*expert_size, es.file_idx, es.file_offs + fills[i].expert*expert_size });
-                } else {
-                    GGML_ASSERT(src != nullptr); // the layers cached without a reader keep their experts in host memory
+                const fill_src & fs = fsrc[i];
+                if (fs.kind == 1) {
+                    // promote from the RAM tier, straight into the bank
+                    const moe_ram_store::group & rg = ram->groups[ram->group_of(fs.key)];
+                    const uint8_t * src = ram_arena + rg.base + (size_t) fs.ram_slot*rg.expert_bytes + ram_prefix;
                     ggml_backend_tensor_set_async(backend, bank, src, fills[i].slot*expert_size, n*expert_size);
+                    ram_promote_bytes += n*expert_size;
+                    ggml_backend_event_t pr_event = ggml_backend_event_new(ggml_backend_get_device(backend));
+                    ggml_backend_event_record(pr_event, backend);
+                    ram_inflight_items.push_back({ fs.key, backend, false, pr_event });
+                } else {
+                    const uint8_t * src = es.ptr != nullptr ? es.ptr + fills[i].expert*expert_size : nullptr;
+                    if (reader) {
+                        uploads.push_back({ bank, fills[i].slot*expert_size, src, n*expert_size, es.file_idx, es.file_offs + fills[i].expert*expert_size, nullptr, -1 });
+                    } else {
+                        GGML_ASSERT(src != nullptr); // the layers cached without a reader keep their experts in host memory
+                        ggml_backend_tensor_set_async(backend, bank, src, fills[i].slot*expert_size, n*expert_size);
+                    }
                 }
                 bytes += n*expert_size;
                 for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
@@ -1652,6 +1966,7 @@ struct llama_moe_cache::impl {
 
         if (!uploads.empty()) {
             reader->upload(backend, uploads);
+            finish_ram_uploads();
             uploads.clear();
         }
 
@@ -1683,6 +1998,10 @@ struct llama_moe_cache::impl {
         }
         if (reader) {
             LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
+        }
+        if (ram != nullptr) {
+            LLAMA_LOG_INFO("llama_moe_cache: RAM tier: %zu experts served from the tier, %.2f MiB streamed from the files, %.2f MiB downloaded on evictions, %.2f MiB promoted\n",
+                ram_hits, ram_file_bytes/1024.0/1024.0, ram_evict_bytes/1024.0/1024.0, ram_promote_bytes/1024.0/1024.0);
         }
     }
 };
@@ -1802,13 +2121,14 @@ bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, s
     }
     const impl::layer & l = pimpl->layers[it->second.il];
     const impl::layer::expert_src & es = l.sources[it->second.ip];
-    pimpl->uploads.push_back({ dst, offset, es.ptr, size, es.file_idx, es.file_offs + offset });
+    pimpl->uploads.push_back({ dst, offset, es.ptr, size, es.file_idx, es.file_offs + offset, nullptr, -1 });
     return true;
 }
 
 void llama_moe_cache::flush_uploads(ggml_backend_t backend) {
     if (!pimpl->uploads.empty()) {
         pimpl->reader->upload(backend, pimpl->uploads);
+        pimpl->finish_ram_uploads();
         pimpl->uploads.clear();
     }
 }

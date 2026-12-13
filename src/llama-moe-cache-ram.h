@@ -6,9 +6,9 @@
 
 // The host RAM tier of the MoE cache: an LRU store of whole experts between the device cache and the model files.
 // One group mirrors one device cache group, the layers of one device sharing an expert tensor layout; a slot holds
-// the bytes of one expert across the expert tensors of the group (scales included in expert_bytes), like the device
-// banks do. The arena is one pinned host buffer owned by the cache; the store hands out the offsets of the slots
-// inside it and never exceeds the budget.
+// the bytes of one expert across the expert tensors of the group, the quantization scales stay with the cache and
+// are uploaded alongside. The arena is one host buffer owned by the cache, pinned when the device offers one; the
+// store hands out the offsets of the slots inside it and never exceeds the budget.
 //
 // Slot states: empty, active (resident, promotable), pending (a GPU eviction is downloading into it),
 // promoting (an upload to the device is reading it). Pending and promoting slots are never eviction victims,
@@ -19,7 +19,7 @@
 struct moe_ram_store {
     struct group_spec {
         std::vector<int32_t> layers; // the layers whose experts this group stores
-        size_t expert_bytes;         // bytes of one expert across the group's expert tensors, scales included
+        size_t expert_bytes;         // bytes of one expert across the group's expert tensors, scales excluded
     };
 
     static constexpr int8_t state_empty     = 0;
