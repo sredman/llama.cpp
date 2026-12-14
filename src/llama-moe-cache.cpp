@@ -1927,7 +1927,12 @@ struct llama_moe_cache::impl {
                     // the bytes come from the RAM tier, the slot is freed once the upload is done
                     ram->begin_promote(key);
                     fsrc[i] = { 1, key, ram->slot_of(key) };
-                } else if (st == moe_ram_store::state_pending || st == moe_ram_store::state_promoting) {
+                } else if (st == moe_ram_store::state_pending) {
+                    // a pending slot with no copy in flight missed tensors along the way (the ones served before a
+                    // free slot existed streamed straight into the graph), its bytes are incomplete: drop the
+                    // reservation, the fill below reads the expert from the model files instead
+                    ram->cancel(key);
+                } else if (st == moe_ram_store::state_promoting) {
                     GGML_ABORT("the MoE RAM tier holds an expert whose copy to the device cache is in flight");
                 }
             }
