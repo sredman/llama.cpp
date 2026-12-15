@@ -2458,6 +2458,69 @@ struct llama_moe_cache::impl {
         }
     }
 
+    // queue the upload of a range of the host expert tensor w into dst for the large batches: the experts the RAM
+    // tier holds are served from the arena, the rest accumulate in one cold range, from the host memory of the
+    // model when the load mode kept the bytes resident, else from the model files. Everything is queued and the
+    // flush issues it on the backend of the caller: the arena reads run on that stream, ahead of any download
+    // that could overwrite their slot later
+    bool upload_experts_tier(const binding & b, const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size) {
+        const group & g = groups[layers[b.il].ig];
+        const size_t expert_size = g.ref[b.ip]->nb[2];
+        if (offset % expert_size != 0) {
+            return false; // a range that does not start at an expert boundary cannot be split per expert
+        }
+        const size_t end = offset + size;
+
+        size_t cold_begin = SIZE_MAX;
+        size_t cold_end   = 0;
+        for (int64_t e = (int64_t) offset/expert_size; (size_t) e*expert_size < end; ++e) {
+            const size_t e_begin = std::max(offset, (size_t) e*expert_size);
+            const size_t e_end   = std::min(end,     (size_t) (e+1)*expert_size);
+            const int32_t key    = g.lru.make_key(b.il, (int32_t) e);
+            if (ram->state_of(key) == moe_ram_store::state_pending) {
+                drain_ram_key(key); // complete the eviction download so that the tier can serve the expert
+            }
+            const int8_t st = ram->state_of(key);
+            if (st == moe_ram_store::state_active || st == moe_ram_store::state_promoting) {
+                if (cold_begin != SIZE_MAX) {
+                    push_cold(cold_begin, cold_end, w, dst);
+                    cold_begin = SIZE_MAX;
+                }
+                const moe_ram_store::group & rg = ram->groups[ram->group_of(key)];
+                const uint8_t * src = ram_arena + rg.base + (size_t) ram->slot_of(key)*rg.expert_bytes + ram_prefix_of(g, b.ip) + (e_begin - (size_t) e*expert_size);
+                uploads.push_back({ dst, e_begin, src, e_end - e_begin });
+                ram->touch(key);
+                ram_hits++;
+            } else if (cold_begin == SIZE_MAX) {
+                cold_begin = e_begin;
+                cold_end   = e_end;
+            } else {
+                cold_end = e_end;
+            }
+        }
+        if (cold_begin != SIZE_MAX) {
+            push_cold(cold_begin, cold_end, w, dst);
+        }
+        return true;
+    }
+
+    // queue one cold range of an expert tensor: from its host address when the model keeps the bytes resident,
+    // else from the model files through the reader
+    void push_cold(size_t begin, size_t finish, const ggml_tensor * w, ggml_tensor * dst) {
+        const uint8_t * src = w->buffer != nullptr ? (const uint8_t *) w->data + begin : nullptr;
+        if (src != nullptr) {
+            uploads.push_back({ dst, begin, src, finish - begin });
+            return;
+        }
+        const auto it = bindings.find(w);
+        GGML_ASSERT(it != bindings.end());
+        const layer::expert_src & es = layers[it->second.il].sources[it->second.ip];
+        if (es.file_idx < 0 || reader == nullptr) {
+            GGML_ABORT("the expert has neither a host source nor a reader to stream it from the model files");
+        }
+        uploads.push_back({ dst, begin, nullptr, finish - begin, es.file_idx, es.file_offs + begin });
+    }
+
     // the devices that cache host experts, if their compute buffer has no size limit
     // with a limit, all chunks are reallocated when one grows, and some backends give all buffers the same address, so borrow_prepare would not see that the banks are lost
     std::vector<ggml_backend_t> borrow_backends() const {
@@ -2942,18 +3005,33 @@ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor 
 }
 
 bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size) {
-    if (!pimpl->reader || pimpl->pins.has(w)) {
-        return false;
+    const auto it = pimpl->bindings.find(w);
+    if (it == pimpl->bindings.end() || pimpl->ram == nullptr) {
+        if (!pimpl->reader || pimpl->pins.has(w) || w->data == nullptr) {
+            return false;
+        }
+        pimpl->uploads.push_back({ dst, offset, (const uint8_t *) w->data + offset, size });
+        return true;
     }
-    pimpl->uploads.push_back({ dst, offset, (const uint8_t *) w->data + offset, size });
-    return true;
+    return pimpl->upload_experts_tier(it->second, w, dst, offset, size);
 }
 
 void llama_moe_cache::flush_uploads(ggml_backend_t backend) {
-    if (!pimpl->uploads.empty()) {
-        pimpl->reader->upload(backend, pimpl->uploads);
-        pimpl->uploads.clear();
+    if (pimpl->uploads.empty()) {
+        return;
     }
+    if (pimpl->reader != nullptr) {
+        pimpl->reader->upload(backend, pimpl->uploads);
+    } else {
+        // without a reader the ranges can only come from their host source, the file-only ones cannot be served
+        for (const auto & r : pimpl->uploads) {
+            if (r.src == nullptr) {
+                GGML_ABORT("the MoE cache has no reader to stream the experts it does not hold");
+            }
+            ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
+        }
+    }
+    pimpl->uploads.clear();
 }
 
 uint32_t llama_moe_cache::borrow_n_tokens() const {
