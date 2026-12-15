@@ -500,8 +500,10 @@ struct moe_cache_reader {
     struct range {
         ggml_tensor   * dst;
         size_t          offs; // in dst
-        const uint8_t * src;  // in a mapping
+        const uint8_t * src;  // in a mapping, nullptr when the bytes come from the file below
         size_t          size;
+        int32_t         file_idx  = -1; // index into the model files read directly, -1 to resolve src in a mapping
+        size_t          file_offs = 0;  // byte offset of the bytes in their file
     };
 
     static constexpr int32_t n_threads = 8;
@@ -550,6 +552,10 @@ struct moe_cache_reader {
     };
 
     std::vector<file> files;
+    // the model files opened for direct I/O whatever the load mode did, indexed like the model's files: under a
+    // load mode without mappings the experts have no host address to read from, the files are the only source
+    // of the fills. addr is null when a file cannot be read with direct I/O
+    std::vector<file> tfiles;
     std::unordered_map<ggml_backend_t, stage> stages;
     bool   ok    = true; // false after a failed read, then the uploads read through mmap
     size_t bytes = 0;    // read with direct I/O
@@ -595,7 +601,47 @@ struct moe_cache_reader {
             align_max = std::max(align_max, align);
             files.push_back({ (const uint8_t *) m.addr, m.size, align, std::move(f), fd });
         }
-        if (files.empty()) {
+
+        // the model files opened for direct I/O whatever the load mode did, see tfiles
+        for (const auto & fi : model.get_files()) {
+            if (fi.path.empty() || fi.size == 0) {
+                tfiles.push_back({ nullptr, fi.size, 1, nullptr, native_file{} });
+                continue;
+            }
+            std::unique_ptr<llama_file> f;
+            size_t align = 1;
+            bool   bad   = false;
+            try {
+                // opened with O_DIRECT whatever the load mode did, the alignment the reads require comes from the open
+                f = std::make_unique<llama_file>(fi.path.c_str(), "rb", true);
+                align = f->read_alignment();
+                bad = !f->has_direct_io() || f->size() != fi.size || align == 0 || (align & (align - 1)) != 0 || align > slot_size;
+            } catch (const std::exception & err) {
+                // the file cannot be reopened, e.g. a model built in memory has no real path
+                LLAMA_LOG_DEBUG("%s: %s cannot be opened, it cannot source the cache fills: %s\n", __func__, fi.path.c_str(), err.what());
+                tfiles.push_back({ nullptr, fi.size, 1, nullptr, native_file{} });
+                continue;
+            }
+            if (bad) {
+                LLAMA_LOG_WARN("%s: %s cannot be read with direct I/O, it cannot source the cache fills\n", __func__, fi.path.c_str());
+                tfiles.push_back({ nullptr, fi.size, align, nullptr, native_file{} });
+                continue;
+            }
+#ifdef _WIN32
+            const HANDLE fd2 = ReOpenFile((HANDLE) _get_osfhandle(f->file_id()), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED);
+            if (fd2 == INVALID_HANDLE_VALUE) {
+                LLAMA_LOG_WARN("%s: %s cannot be read with direct I/O, it cannot source the cache fills\n", __func__, fi.path.c_str());
+                tfiles.push_back({ nullptr, fi.size, align, nullptr, native_file{} });
+                continue;
+            }
+#else
+            const int fd2 = f->file_id();
+#endif
+            tfiles.push_back({ nullptr, fi.size, align, std::move(f), fd2 });
+        }
+
+        const bool any_tfile = std::any_of(tfiles.begin(), tfiles.end(), [](const file & f) { return f.addr != nullptr; });
+        if (files.empty() && !any_tfile) {
             LLAMA_LOG_WARN("%s: the experts are not mmap'd from the model files, direct I/O is not used\n", __func__);
             return;
         }
@@ -736,12 +782,51 @@ struct moe_cache_reader {
         }
     }
 
+    // the model file a range reads from directly, nullptr when neither the file nor a mapping can serve it
+    const file * file_of(const range & r) const {
+        if (r.file_idx >= 0) {
+            if (r.file_idx >= (int32_t) tfiles.size()) {
+                return nullptr;
+            }
+            const file & f = tfiles[r.file_idx];
+            return f.addr == nullptr ? nullptr : &f;
+        }
+        return find(r.src, r.size);
+    }
+
+    // a range the worker path cannot serve: from its source when it has one, else read synchronously from its file
+    void upload_fallback(ggml_backend_t backend, const range & r) {
+        if (r.src != nullptr) {
+            ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
+            return;
+        }
+        const file * f = file_of(r);
+        if (f == nullptr) {
+            GGML_ABORT("the MoE cache fill has neither a host source nor a readable model file");
+        }
+        // an aligned window over the file, the bytes before the wanted ones are read and skipped
+        std::vector<uint8_t> raw(slot_size + 2*f->align, 0);
+        uint8_t * win = raw.data() + ((~reinterpret_cast<uintptr_t>(raw.data()) + 1) & (f->align - 1));
+        for (size_t done = 0; done < r.size; ) {
+            const size_t n     = std::min(slot_size, r.size - done);
+            const size_t start = (r.file_offs + done) & ~(f->align - 1);
+            const size_t skew  = (r.file_offs + done) - start;
+            const size_t n_read = std::min(GGML_PAD(skew + n, f->align), f->size - start);
+            piece p = { f->fd, start, n_read, n_read, f->align, win, r.dst, r.offs + done, nullptr, skew, n };
+            if (!read_piece(p)) {
+                GGML_ABORT("the model file could not source a MoE cache fill");
+            }
+            ggml_backend_tensor_set(p.dst, win + skew, p.dst_offs, p.n);
+            done += n;
+        }
+    }
+
     // the ranges outside of the mappings with direct I/O are uploaded from their source
     void upload(ggml_backend_t backend, const std::vector<range> & ranges) {
         const auto it = stages.find(backend);
         if (!ok || it == stages.end()) {
             for (const range & r : ranges) {
-                ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
+                upload_fallback(backend, r);
             }
             return;
         }
@@ -750,18 +835,19 @@ struct moe_cache_reader {
         // the workers are idle between uploads
         pieces.clear();
         for (const range & r : ranges) {
-            const file * f = find(r.src, r.size);
+            const file * f = file_of(r);
             if (f == nullptr) {
-                ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
+                upload_fallback(backend, r);
                 continue;
             }
+            const size_t base = r.file_idx >= 0 ? r.file_offs : (size_t) (r.src - f->addr);
             for (size_t done = 0; done < r.size; ) {
-                const size_t offs   = (r.src - f->addr) + done;
+                const size_t offs   = base + done;
                 const size_t skew   = offs & (f->align - 1);
                 const size_t n      = std::min(r.size - done, slot_size - skew);
                 const size_t n_read = GGML_PAD(skew + n, f->align);
                 const size_t start  = offs - skew;
-                pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src + done, skew, n });
+                pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src != nullptr ? r.src + done : nullptr, skew, n });
                 done += n;
             }
         }
@@ -802,7 +888,8 @@ struct moe_cache_reader {
                     ok = false;
                 }
             }
-            if (p.buf != nullptr && state[i] == 1) {
+            // a failed read is retried synchronously into the slot, so that a file-only range still uploads its bytes
+            if (p.buf != nullptr && (state[i] == 1 || read_piece(p))) {
                 ggml_backend_tensor_set_async(backend, p.dst, p.buf + p.skew, p.dst_offs, p.n);
                 slot & s = st.slots[(st.next + i) % st.slots.size()];
                 if (s.event) {
@@ -810,8 +897,10 @@ struct moe_cache_reader {
                 }
                 s.busy = true;
                 bytes += p.n;
-            } else {
+            } else if (p.src != nullptr) {
                 ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
+            } else {
+                GGML_ABORT("the model file could not source a MoE cache fill");
             }
         }
 
@@ -1042,6 +1131,13 @@ struct llama_moe_cache::impl {
         int32_t n_used = 0;                 // experts selected per token by the graph, set by build_lookup
         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
         std::vector<std::array<std::vector<float>, LLAMA_MOE_CACHE_SCALE_COUNT>> scales;
+
+        // where the bytes of each expert tensor live, for the fills the RAM tier streams from the model files
+        struct expert_src {
+            int32_t  file_idx  = -1; // index into the model files, -1 when the bytes are not known to be in a file
+            size_t   file_offs = 0;  // byte offset of the expert tensor data within its file
+        };
+        std::vector<expert_src> sources; // [experts]
     };
 
     struct binding {
@@ -1382,6 +1478,14 @@ struct llama_moe_cache::impl {
                 std::vector<llama_moe_cache_scales> scales;
                 l.experts = llama_moe_cache_layer_experts(model.layers[il], &model.w_scales, &scales);
                 l.scales.resize(l.experts.size());
+                // where the bytes of each expert tensor live, for the fills the RAM tier streams from the model files
+                l.sources.resize(l.experts.size());
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    const llama_model::tensor_location * loc = model.get_tensor_location(l.experts[ip]);
+                    if (loc != nullptr && loc->idx < model.get_files().size()) {
+                        l.sources[ip] = { (int32_t) loc->idx, loc->offs };
+                    }
+                }
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     ggml_tensor * bank   = g.banks[ip];
                     ggml_tensor * cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots + n_zero, bank->nb[1], bank->nb[2], 0);
@@ -1586,7 +1690,24 @@ struct llama_moe_cache::impl {
                     }
                 }
             }
-            if (mapped > 0) {
+            // when the loader left the routed experts to the RAM tier they have no host address: the fills can
+            // only come from the model files, whatever the pressure trigger would decide
+            bool need_files = false;
+            for (const layer & l : layers) {
+                if (l.ig < 0) {
+                    continue;
+                }
+                for (const ggml_tensor * t : l.experts) {
+                    if (model.moe_skipped_experts().count(ggml_get_name(t)) != 0) {
+                        need_files = true;
+                        break;
+                    }
+                }
+                if (need_files) {
+                    break;
+                }
+            }
+            if (mapped > 0 || need_files) {
                 const char * env_direct_io = getenv("LLAMA_MOE_CACHE_DIRECT_IO");
                 const size_t mem_after     = llama_moe_cache_mem_available();
                 size_t mem_avail = mem_after;
@@ -1600,9 +1721,13 @@ struct llama_moe_cache::impl {
                 if (env_direct_io != nullptr && *env_direct_io != '\0') {
                     direct_io = atoi(env_direct_io) != 0;
                 }
-                LLAMA_LOG_INFO("%s: %.2f GiB of %smmap'd host experts, %.2f GiB of memory available, direct I/O %s%s\n", __func__,
+                if (need_files) {
+                    direct_io = true;
+                }
+                LLAMA_LOG_INFO("%s: %.2f GiB of %smmap'd host experts, %.2f GiB of memory available, direct I/O %s%s%s\n", __func__,
                     mapped/1024.0/1024.0/1024.0, pins.empty() ? "" : "unpinned ", mem_avail/1024.0/1024.0/1024.0, direct_io ? "on" : "off",
-                    env_direct_io != nullptr && *env_direct_io != '\0' ? " (LLAMA_MOE_CACHE_DIRECT_IO)" : "");
+                    env_direct_io != nullptr && *env_direct_io != '\0' ? " (LLAMA_MOE_CACHE_DIRECT_IO)" : "",
+                    need_files ? ", the RAM tier streams its misses from the model files" : "");
                 if (direct_io) {
                     std::vector<ggml_backend_t> cache_backends;
                     for (const device & d : devices) {
