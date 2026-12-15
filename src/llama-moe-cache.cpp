@@ -242,15 +242,22 @@ struct moe_cache_lru {
         int32_t slot;
     };
 
+    // an expert a plan() evicted from the device cache, the RAM tier downloads it before the slot is refilled
+    struct eviction {
+        int32_t key;  // il*n_expert + e of the evicted expert
+        int32_t slot; // slot of the device cache it leaves
+    };
+
     // give a slot to each expert selected by ids (n_tokens tokens) in layer il
     // n_cpu(n) of the n misses are left to the CPU and read a zero slot on the device, they are not cached
     // a zero slot is used at most once per token, a miss that does not get one is cached instead
     // returns false if the ids select more distinct experts than there are slots
     template <typename F>
     bool plan(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, int32_t n_used, int32_t n_zero, F && n_cpu,
-            std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit) {
+            std::vector<fill> & fills, std::vector<fill> & cpu, std::vector<eviction> & evicted, size_t & n_hit) {
         fills.clear();
         cpu.clear();
+        evicted.clear();
         n_hit = 0;
 
         if (++seen_gen == 0) {
@@ -334,6 +341,7 @@ struct moe_cache_lru {
         for (int32_t e : misses) {
             const int32_t s = victim(il);
             if (key_of[s] >= 0) {
+                evicted.push_back({ key_of[s], s });
                 slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
             } else {
                 n_filled++;
@@ -1148,7 +1156,7 @@ struct llama_moe_cache::impl {
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t ram_size) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
-            n_layer_main((int32_t) model.hparams.n_layer()), ram_size(ram_size) {
+            ram_size(ram_size), n_layer_main((int32_t) model.hparams.n_layer()) {
         if (ram_size > 0 && cpu_share > 0.0f) {
             throw std::runtime_error("MoE cache: the RAM tier does not support computing the misses on the CPU, they are streamed from the RAM tier instead (moe_cache_cpu_share)");
         }
@@ -2099,6 +2107,10 @@ struct llama_moe_cache::impl {
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
         ggml_backend_synchronize(backend);
 
+        // the stream is drained here anyway: complete the RAM tier work queued on it by the previous ubatches,
+        // their downloads are resident now and their promotions keep the arena slots held
+        drain_ram();
+
         if (trace != nullptr) {
             write_trace(il, n_used);
         }
@@ -2111,7 +2123,8 @@ struct llama_moe_cache::impl {
             return (size_t) (acc >> 16);
         };
         size_t n_hit = 0;
-        if (!g.lru.plan(il, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
+        std::vector<moe_cache_lru::eviction> evicted;
+        if (!g.lru.plan(il, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, evicted, n_hit)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
         if (has_cpu) {
@@ -2123,6 +2136,34 @@ struct llama_moe_cache::impl {
             for (const auto & f : cpu) {
                 cpu_map[f.expert] = f.expert;
                 l.cpu_experts.push_back(f.expert);
+            }
+        }
+
+        // the experts evicted from the device cache download into the RAM tier ahead of the refills of their
+        // slots on the same stream, so that their bytes leave the banks before the new experts overwrite them
+        if (ram != nullptr) {
+            for (const moe_cache_lru::eviction & ev : evicted) {
+                if (ram->holds(ev.key)) {
+                    // the tier already holds the expert, the bytes being immutable the copy is still valid: only
+                    // the device residency ends, no download needed
+                    ram->set_in_vram(ev.key, false);
+                    continue;
+                }
+                const int32_t rs = ram->reserve(ev.key);
+                if (rs < 0) {
+                    continue; // nothing can be had right now, the expert is dropped instead of downloaded
+                }
+                const moe_ram_store::group & rg = ram->groups[ram->group_of(ev.key)];
+                size_t ram_offs = rg.base + (size_t) rs*rg.expert_bytes;
+                for (size_t ip = 0; ip < g.ref.size(); ++ip) {
+                    const size_t expert_size = g.ref[ip]->nb[2];
+                    ggml_backend_tensor_get_async(backend, g.banks[ip], ram_arena + ram_offs, (size_t) ev.slot*expert_size, expert_size);
+                    ram_offs += expert_size;
+                    ram_evict_bytes += expert_size;
+                }
+                ggml_backend_event_t ev_event = ggml_backend_event_new(ggml_backend_get_device(backend));
+                ggml_backend_event_record(ev_event, backend);
+                ram_inflight_items.push_back({ ev.key, backend, true, ev_event });
             }
         }
 
