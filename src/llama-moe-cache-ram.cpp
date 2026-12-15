@@ -144,11 +144,21 @@ int32_t moe_ram_store::reserve(int32_t key) {
         }
     }
     if (s < 0) {
-        // otherwise evict the least recently used active slot; pending and promoting slots are never victims
+        // otherwise evict the experts resident in the device cache first, their RAM copy being redundant,
+        // the least recently used of them first; pending and promoting slots are never victims
         for (int32_t i = g.head; i >= 0; i = g.next[i]) {
-            if (g.state[i] == state_active) {
+            if (g.state[i] == state_active && g.in_vram[i]) {
                 s = i;
                 break;
+            }
+        }
+        // with none resident the plain LRU applies over the remaining active slots
+        if (s < 0) {
+            for (int32_t i = g.head; i >= 0; i = g.next[i]) {
+                if (g.state[i] == state_active) {
+                    s = i;
+                    break;
+                }
             }
         }
         if (s < 0) {
@@ -208,7 +218,9 @@ void moe_ram_store::end_promote(int32_t key) {
     }
     const int32_t ig = group_of(key);
     if (groups[ig].state[s] == state_promoting) {
-        free_slot(ig, s);
+        // the promotion is done: the expert lives in the device cache as well, the slot stays held
+        groups[ig].state[s] = state_active;
+        touch(key);
     }
 }
 
