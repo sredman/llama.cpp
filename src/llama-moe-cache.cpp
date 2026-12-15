@@ -1668,8 +1668,12 @@ struct llama_moe_cache::impl {
             }
             const size_t mem_before = llama_moe_cache_mem_available();
             size_t newly_pinned = 0;
-            for (const auto & [reg, experts] : reg_experts) {
-                newly_pinned += pins.pin(model, reg, experts, mappings);
+            // with the RAM tier active the arena is the pinned host source of the fills: pinning the resident
+            // experts on top would hold their bytes twice, unevictably, for copies the tier does not make
+            if (ram == nullptr) {
+                for (const auto & [reg, experts] : reg_experts) {
+                    newly_pinned += pins.pin(model, reg, experts, mappings);
+                }
             }
 
             // when the unpinned mmap'd experts do not fit in the remaining page cache, read them with direct I/O
