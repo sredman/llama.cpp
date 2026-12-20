@@ -15,6 +15,9 @@
 #     is not injected by this instance's runner pool, so do not switch back to
 #     it; if PACKAGES_TOKEN is missing from this repo's secrets, add it here or
 #     at the org level.
+#   - The runner's docker talks to a REMOTE BuildKit cluster, so the images are
+#     built with --push (a plain build would leave them in the build cache,
+#     unreachable for docker push). Keep --push when editing the build steps.
 #   - ROCm: deliberately NOT built on push. Upstream's Ubuntu ROCm release
 #     path is currently broken/disabled (#35140 reverted #35094, HIP ccache
 #     issue unresolved as of 2026-12-18), and this branch predates both. The
@@ -43,6 +46,10 @@ on:
         options: [ "no", "yes" ]
         default: "no"
 
+concurrency:
+  group: build-docker-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   REGISTRY: git.home.arpa
   IMAGE: shackamansion-lab/llama.cpp
@@ -62,6 +69,7 @@ jobs:
           SHORT="${GITHUB_SHA::7}"
           echo "$TOKEN" | docker login "$REGISTRY" -u ci --password-stdin
           # Heavy build: GGML_CPU_ALL_VARIANTS=ON compiles every CPU variant.
+          # --push is required with the runner's remote BuildKit driver.
           docker build \
             --file .devops/vulkan.Dockerfile \
             --target server \
@@ -70,9 +78,8 @@ jobs:
             --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --tag "$REGISTRY/$IMAGE:vulkan-$SHORT" \
             --tag "$REGISTRY/$IMAGE:vulkan-latest" \
+            --push \
             .
-          docker push "$REGISTRY/$IMAGE:vulkan-$SHORT"
-          docker push "$REGISTRY/$IMAGE:vulkan-latest"
 
   rocm:
     name: ROCm image (disabled upstream)
@@ -88,6 +95,7 @@ jobs:
           set -eux
           SHORT="${GITHUB_SHA::7}"
           echo "$TOKEN" | docker login "$REGISTRY" -u ci --password-stdin
+          # --push is required with the runner's remote BuildKit driver.
           docker build \
             --file .devops/rocm.Dockerfile \
             --target server \
@@ -96,6 +104,5 @@ jobs:
             --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --tag "$REGISTRY/$IMAGE:rocm-$SHORT" \
             --tag "$REGISTRY/$IMAGE:rocm-latest" \
+            --push \
             .
-          docker push "$REGISTRY/$IMAGE:rocm-$SHORT"
-          docker push "$REGISTRY/$IMAGE:rocm-latest"
