@@ -23,7 +23,13 @@
 #     export every layer to the registry (vulkan-cache / rocm-cache tags,
 #     mode=max) and import them on the next run. That registry cache is also
 #     what makes the retry below cheap: after an RPC drop, completed layers
-#     come back and only the unfinished part recompiles.
+#     come back and only the unfinished part recompiles. Caveat measured on
+#     2026-12-20: a FAILED build exports nothing, so a retry restarts the
+#     compile from zero; and the cluster drops RPC connections at random
+#     between ~15 and ~29 min, which no cold compile fits. When that bites,
+#     seed the cache and image from a stable machine instead (see the Dec 20
+#     issue comment for the exact buildx command); remove the seed builder
+#     afterwards with: docker buildx rm seedbuilder.
 #   - ROCm: deliberately NOT built on push. Upstream's Ubuntu ROCm release
 #     path is currently broken/disabled (#35140 reverted #35094, HIP ccache
 #     issue unresolved as of 2026-12-18), and this branch predates both. The
