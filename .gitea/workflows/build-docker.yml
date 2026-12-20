@@ -1,0 +1,92 @@
+# Builds the Vulkan docker image for wip/moe-cache-unified-tier and pushes it
+# to this Gitea instance's package registry (git.home.arpa/shackamansion-lab/llama.cpp).
+#
+# How to change this later:
+#   - Branches that build: edit on.push.branches below.
+#   - Image name / tags: edit REGISTRY and IMAGE below. Each run pushes an
+#     immutable tag (vulkan-<short-sha>) plus a moving tag (vulkan-latest).
+#   - Which image variant: --target below. Upstream stages are full (tools +
+#     python conversion scripts), light (CLI binaries only) and server
+#     (llama-server, the one built here). Add more builds by copying the step.
+#   - Runner: runs-on assumes a stock act_runner label (ubuntu-latest). Change
+#     it to the label your runner registers with if the job stays queued.
+#   - ROCm: deliberately NOT built on push. Upstream's Ubuntu ROCm release
+#     path is currently broken/disabled (#35140 reverted #35094, HIP ccache
+#     issue unresolved as of 2026-12-18), and this branch predates both. The
+#     rocm job below is wired but off: run the workflow manually with the
+#     "rocm" input set to "yes" to try it anyway, or delete its if: line
+#     once upstream fixes the build.
+#
+# Trigger note: this repo on git.home.arpa is a MIRROR of the GitHub fork,
+# and mirror syncs do not fire workflow events. A push to GitHub lands here
+# within the mirror interval (8h, or immediately via
+# POST /repos/shackamansion-lab/llama.cpp/mirror-sync) but does not start a
+# build; kick one off from the Actions tab ("Run workflow") or with:
+#   tea api -X POST -d '{"ref":"wip/moe-cache-unified-tier","inputs":{"rocm":"no"}}' \
+#     "/repos/shackamansion-lab/llama.cpp/actions/workflows/build-docker.yml/dispatches"
+
+name: Build docker images
+
+on:
+  push:
+    branches: [ wip/moe-cache-unified-tier ]
+  workflow_dispatch:
+    inputs:
+      rocm:
+        description: "Build the ROCm image too (upstream build currently broken/disabled)"
+        type: choice
+        options: [ "no", "yes" ]
+        default: "no"
+
+env:
+  REGISTRY: git.home.arpa
+  IMAGE: shackamansion-lab/llama.cpp
+
+jobs:
+  vulkan:
+    name: Vulkan image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and push Vulkan server image
+        run: |
+          set -eux
+          SHORT="${GITHUB_SHA::7}"
+          echo "$GITHUB_TOKEN" | docker login "$REGISTRY" -u "${GITHUB_ACTOR:-simon}" --password-stdin
+          # Heavy build: GGML_CPU_ALL_VARIANTS=ON compiles every CPU variant.
+          docker build \
+            --file .devops/vulkan.Dockerfile \
+            --target server \
+            --build-arg APP_VERSION="$SHORT" \
+            --build-arg APP_REVISION="$GITHUB_SHA" \
+            --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --tag "$REGISTRY/$IMAGE:vulkan-$SHORT" \
+            --tag "$REGISTRY/$IMAGE:vulkan-latest" \
+            .
+          docker push "$REGISTRY/$IMAGE:vulkan-$SHORT"
+          docker push "$REGISTRY/$IMAGE:vulkan-latest"
+
+  rocm:
+    name: ROCm image (disabled upstream)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.rocm == 'yes' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and push ROCm server image
+        run: |
+          set -eux
+          SHORT="${GITHUB_SHA::7}"
+          echo "$GITHUB_TOKEN" | docker login "$REGISTRY" -u "${GITHUB_ACTOR:-simon}" --password-stdin
+          docker build \
+            --file .devops/rocm.Dockerfile \
+            --target server \
+            --build-arg APP_VERSION="$SHORT" \
+            --build-arg APP_REVISION="$GITHUB_SHA" \
+            --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --tag "$REGISTRY/$IMAGE:rocm-$SHORT" \
+            --tag "$REGISTRY/$IMAGE:rocm-latest" \
+            .
+          docker push "$REGISTRY/$IMAGE:rocm-$SHORT"
+          docker push "$REGISTRY/$IMAGE:rocm-latest"
