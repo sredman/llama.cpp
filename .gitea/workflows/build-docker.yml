@@ -85,7 +85,11 @@ jobs:
           # recompiles the rest, so a second attempt usually fits.
           attempt=1
           while true; do
-            if docker build \
+            # timeout: a dead RPC stream does not always surface as an error -
+            # run 1805 hung silently ~23 min in. The cap turns a hang into a
+            # failure so the retry below can run; 40m is above any legitimate
+            # cold build observed (~29 min worst case before the drops).
+            if timeout 40m docker build \
               --file .devops/vulkan.Dockerfile \
               --target server \
               --cache-from "type=registry,ref=$CACHE_REF" \
@@ -123,9 +127,10 @@ jobs:
           CACHE_REF="$REGISTRY/$IMAGE:rocm-cache"
           # --push is required with the runner's remote BuildKit driver; the
           # registry cache mirrors the vulkan job's (see header notes).
+          # timeout: see the vulkan job - a dead RPC stream can hang silently.
           attempt=1
           while true; do
-            if docker build \
+            if timeout 40m docker build \
               --file .devops/rocm.Dockerfile \
               --target server \
               --cache-from "type=registry,ref=$CACHE_REF" \
