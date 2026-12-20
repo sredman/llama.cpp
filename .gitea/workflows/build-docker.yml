@@ -14,8 +14,16 @@
 #     path is currently broken/disabled (#35140 reverted #35094, HIP ccache
 #     issue unresolved as of 2026-12-18), and this branch predates both. The
 #     rocm job below is wired but off: run the workflow manually with the
-#     "rocm" input ticked to try it anyway, or delete its if: line once
-#     upstream fixes the build.
+#     "rocm" input set to "yes" to try it anyway, or delete its if: line
+#     once upstream fixes the build.
+#
+# Trigger note: this repo on git.home.arpa is a MIRROR of the GitHub fork,
+# and mirror syncs do not fire workflow events. A push to GitHub lands here
+# within the mirror interval (8h, or immediately via
+# POST /repos/shackamansion-lab/llama.cpp/mirror-sync) but does not start a
+# build; kick one off from the Actions tab ("Run workflow") or with:
+#   tea api -X POST -d '{"ref":"wip/moe-cache-unified-tier","inputs":{"rocm":"no"}}' \
+#     "/repos/shackamansion-lab/llama.cpp/actions/workflows/build-docker.yml/dispatches"
 
 name: Build docker images
 
@@ -25,9 +33,10 @@ on:
   workflow_dispatch:
     inputs:
       rocm:
-        description: "Also build the ROCm image (upstream build currently broken/disabled)"
-        type: boolean
-        default: false
+        description: "Build the ROCm image too (upstream build currently broken/disabled)"
+        type: choice
+        options: [ "no", "yes" ]
+        default: "no"
 
 env:
   REGISTRY: git.home.arpa
@@ -60,7 +69,7 @@ jobs:
 
   rocm:
     name: ROCm image (disabled upstream)
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.rocm }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.rocm == 'yes' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
