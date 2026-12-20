@@ -494,8 +494,8 @@ static size_t llama_moe_cache_mem_available() {
 #endif
 }
 
-// reads host experts from the mmap'd model files with O_DIRECT into a ring of pinned slots, and uploads each slot as soon as its read is done
-// when the model does not fit in RAM, an upload from mmap reads the missing pages one fault at a time, and faults from more threads wait on the page cache lock of the file
+// reads host experts from the model files with buffered I/O into a ring of slots, and uploads each slot as soon as its read is done
+// the reads land in the page cache, so repeated misses reuse the kernel's copy of the expert bytes and memory pressure reclaims them like any other file cache
 struct moe_cache_reader {
     struct range {
         ggml_tensor   * dst;
@@ -552,13 +552,13 @@ struct moe_cache_reader {
     };
 
     std::vector<file> files;
-    // the model files opened for direct I/O whatever the load mode did, indexed like the model's files: under a
+    // the model files opened for buffered reading whatever the load mode did, indexed like the model's files: under a
     // load mode without mappings the experts have no host address to read from, the files are the only source
-    // of the fills. addr is null when a file cannot be read with direct I/O
+    // of the fills. addr is null when a file cannot be opened
     std::vector<file> tfiles;
     std::unordered_map<ggml_backend_t, stage> stages;
     bool   ok    = true; // false after a failed read, then the uploads read through mmap
-    size_t bytes = 0;    // read with direct I/O
+    size_t bytes = 0;    // read from the model files
 
     // the workers read pieces[n_taken, n_ready), the calling thread uploads them in order
     std::vector<std::thread> workers;
@@ -575,24 +575,17 @@ struct moe_cache_reader {
 #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
         size_t align_max = 1;
         for (const auto & m : model.get_mappings()) {
-#if defined(__APPLE__)
-            // no O_DIRECT: F_NOCACHE skips the page cache, the reads stay page aligned
+            // buffered reads, so the expert bytes land in the page cache and repeated misses reuse them
             auto f = std::make_unique<llama_file>(m.path.c_str(), "rb", false);
-            const size_t align  = (size_t) sysconf(_SC_PAGESIZE);
-            const bool   direct = fcntl(f->file_id(), F_NOCACHE, 1) != -1;
-#else
-            auto f = std::make_unique<llama_file>(m.path.c_str(), "rb", true);
-            const size_t align  = f->read_alignment();
-            const bool   direct = f->has_direct_io();
-#endif
-            if (!direct || f->size() != m.size || align == 0 || (align & (align - 1)) != 0 || align > slot_size) {
-                LLAMA_LOG_WARN("%s: no direct I/O for %s, its experts are read through mmap\n", __func__, m.path.c_str());
+            const size_t align = 1;
+            if (f->size() != m.size) {
+                LLAMA_LOG_WARN("%s: %s does not match its mapping, its experts are read through mmap\n", __func__, m.path.c_str());
                 continue;
             }
 #ifdef _WIN32
-            const HANDLE fd = ReOpenFile((HANDLE) _get_osfhandle(f->file_id()), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED);
+            const HANDLE fd = ReOpenFile((HANDLE) _get_osfhandle(f->file_id()), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_OVERLAPPED);
             if (fd == INVALID_HANDLE_VALUE) {
-                LLAMA_LOG_WARN("%s: no direct I/O for %s, its experts are read through mmap\n", __func__, m.path.c_str());
+                LLAMA_LOG_WARN("%s: %s cannot be reopened for reading, its experts are read through mmap\n", __func__, m.path.c_str());
                 continue;
             }
 #else
@@ -602,7 +595,7 @@ struct moe_cache_reader {
             files.push_back({ (const uint8_t *) m.addr, m.size, align, std::move(f), fd });
         }
 
-        // the model files opened for direct I/O whatever the load mode did, see tfiles
+        // the model files opened for buffered reading whatever the load mode did, see tfiles
         for (const auto & fi : model.get_files()) {
             if (fi.path.empty() || fi.size == 0) {
                 tfiles.push_back({ nullptr, fi.size, 1, nullptr, native_file{} });
@@ -612,10 +605,9 @@ struct moe_cache_reader {
             size_t align = 1;
             bool   bad   = false;
             try {
-                // opened with O_DIRECT whatever the load mode did, the alignment the reads require comes from the open
-                f = std::make_unique<llama_file>(fi.path.c_str(), "rb", true);
-                align = f->read_alignment();
-                bad = !f->has_direct_io() || f->size() != fi.size || align == 0 || (align & (align - 1)) != 0 || align > slot_size;
+                // opened buffered whatever the load mode did, so the reads land in the page cache like any other file read
+                f = std::make_unique<llama_file>(fi.path.c_str(), "rb", false);
+                bad = f->size() != fi.size;
             } catch (const std::exception & err) {
                 // the file cannot be reopened, e.g. a model built in memory has no real path
                 LLAMA_LOG_DEBUG("%s: %s cannot be opened, it cannot source the cache fills: %s\n", __func__, fi.path.c_str(), err.what());
@@ -623,14 +615,14 @@ struct moe_cache_reader {
                 continue;
             }
             if (bad) {
-                LLAMA_LOG_WARN("%s: %s cannot be read with direct I/O, it cannot source the cache fills\n", __func__, fi.path.c_str());
+                LLAMA_LOG_WARN("%s: %s does not match its recorded size, it cannot source the cache fills\n", __func__, fi.path.c_str());
                 tfiles.push_back({ nullptr, fi.size, align, nullptr, native_file{} });
                 continue;
             }
 #ifdef _WIN32
-            const HANDLE fd2 = ReOpenFile((HANDLE) _get_osfhandle(f->file_id()), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED);
+            const HANDLE fd2 = ReOpenFile((HANDLE) _get_osfhandle(f->file_id()), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_OVERLAPPED);
             if (fd2 == INVALID_HANDLE_VALUE) {
-                LLAMA_LOG_WARN("%s: %s cannot be read with direct I/O, it cannot source the cache fills\n", __func__, fi.path.c_str());
+                LLAMA_LOG_WARN("%s: %s cannot be reopened for reading, it cannot source the cache fills\n", __func__, fi.path.c_str());
                 tfiles.push_back({ nullptr, fi.size, align, nullptr, native_file{} });
                 continue;
             }
@@ -642,7 +634,7 @@ struct moe_cache_reader {
 
         const bool any_tfile = std::any_of(tfiles.begin(), tfiles.end(), [](const file & f) { return f.addr != nullptr; });
         if (files.empty() && !any_tfile) {
-            LLAMA_LOG_WARN("%s: the experts are not mmap'd from the model files, direct I/O is not used\n", __func__);
+            LLAMA_LOG_WARN("%s: the experts are not mmap'd from the model files and no model file can be opened, the reader is not used\n", __func__);
             return;
         }
         for (ggml_backend_t backend : backends) {
@@ -674,12 +666,12 @@ struct moe_cache_reader {
         for (int32_t i = 0; i < n_threads; ++i) {
             workers.emplace_back([this] { worker(); });
         }
-        LLAMA_LOG_INFO("%s: reading the uploaded experts with direct I/O, %d threads, %d pinned slots of %zu MiB per device\n", __func__, n_threads, n_slots, slot_size/1024/1024);
+        LLAMA_LOG_INFO("%s: reading the uploaded experts with buffered I/O through the page cache, %d threads, %d slots of %zu MiB per device\n", __func__, n_threads, n_slots, slot_size/1024/1024);
 #else
         GGML_UNUSED(model);
         GGML_UNUSED(backends);
         GGML_UNUSED(n_slots);
-        LLAMA_LOG_WARN("%s: direct I/O is not supported on this platform, the experts are read through mmap\n", __func__);
+        LLAMA_LOG_WARN("%s: model file reading is not supported on this platform, the experts are read through mmap\n", __func__);
 #endif
     }
 
@@ -821,7 +813,7 @@ struct moe_cache_reader {
         }
     }
 
-    // the ranges outside of the mappings with direct I/O are uploaded from their source
+    // the ranges the staged path cannot serve fall back to their source or a synchronous file read
     void upload(ggml_backend_t backend, const std::vector<range> & ranges) {
         const auto it = stages.find(backend);
         if (!ok || it == stages.end()) {
@@ -884,7 +876,7 @@ struct moe_cache_reader {
                 std::unique_lock<std::mutex> lock(mutex);
                 cv_done.wait(lock, [&] { return state[i] != 0; });
                 if (state[i] == 2 && ok) {
-                    LLAMA_LOG_WARN("%s: direct I/O read failed, reading the experts through mmap from now on\n", __func__);
+                    LLAMA_LOG_WARN("%s: reading a model file failed, reading the experts through mmap from now on\n", __func__);
                     ok = false;
                 }
             }
@@ -1676,9 +1668,10 @@ struct llama_moe_cache::impl {
                 }
             }
 
-            // when the unpinned mmap'd experts do not fit in the remaining page cache, read them with direct I/O
+            // when the unpinned mmap'd experts do not fit in the remaining page cache, stream them from the model
+            // files through the reader instead; the reader's reads are buffered, so what fits stays cached for reuse
             // close to the limit the page cache still serves most of the misses after the first batches, so mmap stays faster in decode
-            // LLAMA_MOE_CACHE_DIRECT_IO=0/1 turns it off/on
+            // LLAMA_MOE_CACHE_DIRECT_IO=0/1 turns it off/on (legacy name, it switches the reader)
             size_t mapped = 0;
             for (const layer & l : layers) {
                 for (const ggml_tensor * t : l.experts) {
@@ -1728,7 +1721,7 @@ struct llama_moe_cache::impl {
                 if (need_files) {
                     direct_io = true;
                 }
-                LLAMA_LOG_INFO("%s: %.2f GiB of %smmap'd host experts, %.2f GiB of memory available, direct I/O %s%s%s\n", __func__,
+                LLAMA_LOG_INFO("%s: %.2f GiB of %smmap'd host experts, %.2f GiB of memory available, reader streaming %s%s%s\n", __func__,
                     mapped/1024.0/1024.0/1024.0, pins.empty() ? "" : "unpinned ", mem_avail/1024.0/1024.0/1024.0, direct_io ? "on" : "off",
                     env_direct_io != nullptr && *env_direct_io != '\0' ? " (LLAMA_MOE_CACHE_DIRECT_IO)" : "",
                     need_files ? ", the RAM tier streams its misses from the model files" : "");
@@ -2800,7 +2793,7 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
         }
         if (reader) {
-            LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
+            LLAMA_LOG_INFO("llama_moe_cache: model file reads: %.2f MiB, buffered through the page cache%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", reader disabled after a failed read");
         }
         if (ram != nullptr) {
             LLAMA_LOG_INFO("llama_moe_cache: RAM tier: %zu experts served from the tier, %.2f MiB streamed from the files, %.2f MiB downloaded on evictions, %.2f MiB promoted\n",
