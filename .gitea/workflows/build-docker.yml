@@ -18,6 +18,12 @@
 #   - The runner's docker talks to a REMOTE BuildKit cluster, so the images are
 #     built with --push (a plain build would leave them in the build cache,
 #     unreachable for docker push). Keep --push when editing the build steps.
+#   - Layer cache: the cluster may schedule each run on a different worker pod,
+#     so its local cache does not survive between jobs. The builds therefore
+#     export every layer to the registry (vulkan-cache / rocm-cache tags,
+#     mode=max) and import them on the next run. That registry cache is also
+#     what makes the retry below cheap: after an RPC drop, completed layers
+#     come back and only the unfinished part recompiles.
 #   - ROCm: deliberately NOT built on push. Upstream's Ubuntu ROCm release
 #     path is currently broken/disabled (#35140 reverted #35094, HIP ccache
 #     issue unresolved as of 2026-12-18), and this branch predates both. The
@@ -68,18 +74,37 @@ jobs:
           set -eux
           SHORT="${GITHUB_SHA::7}"
           echo "$TOKEN" | docker login "$REGISTRY" -u ci --password-stdin
-          # Heavy build: GGML_CPU_ALL_VARIANTS=ON compiles every CPU variant.
-          # --push is required with the runner's remote BuildKit driver.
-          docker build \
-            --file .devops/vulkan.Dockerfile \
-            --target server \
-            --build-arg APP_VERSION="$SHORT" \
-            --build-arg APP_REVISION="$GITHUB_SHA" \
-            --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            --tag "$REGISTRY/$IMAGE:vulkan-$SHORT" \
-            --tag "$REGISTRY/$IMAGE:vulkan-latest" \
-            --push \
-            .
+          # Diagnostics: which docker endpoint does this job actually talk to?
+          # (The remote-build question keeps coming up; this answers it from
+          # inside the job. Harmless noise otherwise.)
+          docker context ls || true
+          ls -la /var/run/docker.sock 2>/dev/null || echo "no local docker socket in the job container"
+          CACHE_REF="$REGISTRY/$IMAGE:vulkan-cache"
+          # Retry once on failure: with the registry cache below, a retry after
+          # an RPC drop reuses the layers that already completed and only
+          # recompiles the rest, so a second attempt usually fits.
+          attempt=1
+          while true; do
+            if docker build \
+              --file .devops/vulkan.Dockerfile \
+              --target server \
+              --cache-from "type=registry,ref=$CACHE_REF" \
+              --cache-to "type=registry,ref=$CACHE_REF,mode=max" \
+              --build-arg APP_VERSION="$SHORT" \
+              --build-arg APP_REVISION="$GITHUB_SHA" \
+              --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+              --tag "$REGISTRY/$IMAGE:vulkan-$SHORT" \
+              --tag "$REGISTRY/$IMAGE:vulkan-latest" \
+              --push \
+              .; then
+              break
+            fi
+            if [ "$attempt" -ge 2 ]; then
+              exit 1
+            fi
+            attempt=$((attempt + 1))
+            sleep 15
+          done
 
   rocm:
     name: ROCm image (disabled upstream)
@@ -95,14 +120,28 @@ jobs:
           set -eux
           SHORT="${GITHUB_SHA::7}"
           echo "$TOKEN" | docker login "$REGISTRY" -u ci --password-stdin
-          # --push is required with the runner's remote BuildKit driver.
-          docker build \
-            --file .devops/rocm.Dockerfile \
-            --target server \
-            --build-arg APP_VERSION="$SHORT" \
-            --build-arg APP_REVISION="$GITHUB_SHA" \
-            --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            --tag "$REGISTRY/$IMAGE:rocm-$SHORT" \
-            --tag "$REGISTRY/$IMAGE:rocm-latest" \
-            --push \
-            .
+          CACHE_REF="$REGISTRY/$IMAGE:rocm-cache"
+          # --push is required with the runner's remote BuildKit driver; the
+          # registry cache mirrors the vulkan job's (see header notes).
+          attempt=1
+          while true; do
+            if docker build \
+              --file .devops/rocm.Dockerfile \
+              --target server \
+              --cache-from "type=registry,ref=$CACHE_REF" \
+              --cache-to "type=registry,ref=$CACHE_REF,mode=max" \
+              --build-arg APP_VERSION="$SHORT" \
+              --build-arg APP_REVISION="$GITHUB_SHA" \
+              --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+              --tag "$REGISTRY/$IMAGE:rocm-$SHORT" \
+              --tag "$REGISTRY/$IMAGE:rocm-latest" \
+              --push \
+              .; then
+              break
+            fi
+            if [ "$attempt" -ge 2 ]; then
+              exit 1
+            fi
+            attempt=$((attempt + 1))
+            sleep 15
+          done

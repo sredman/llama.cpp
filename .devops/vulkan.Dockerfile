@@ -39,8 +39,13 @@ COPY . .
 
 COPY --from=web /app/ui/apps/chat/dist ui/apps/chat/dist
 
-RUN cmake -B build -DGGML_NATIVE=OFF -DGGML_VULKAN=ON -DLLAMA_BUILD_TESTS=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON && \
-    cmake --build build --config Release -j$(nproc)
+RUN cmake -B build -DGGML_NATIVE=OFF -DGGML_VULKAN=ON -DLLAMA_BUILD_TESTS=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON
+
+# Split the compile into two cacheable layers: the CI builder can drop the RPC
+# stream mid-build, and a completed half survives in the registry cache, so a
+# retry resumes from it instead of starting over.
+RUN cmake --build build --config Release --target ggml -j$(nproc)
+RUN cmake --build build --config Release -j$(nproc)
 
 RUN mkdir -p /app/lib && \
     find build -name "*.so*" -exec cp -P {} /app/lib \;
