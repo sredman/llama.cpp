@@ -133,6 +133,15 @@ extern "C" {
     GGML_API void                 ggml_backend_event_wait(ggml_backend_t backend, ggml_backend_event_t event);
 
     //
+    // Upload stream: a second stream for host-to-device copies, so that transfers can overlap with computation
+    //
+
+    GGML_API bool ggml_backend_supports_upload_stream(ggml_backend_t backend);
+    GGML_API bool ggml_backend_upload_copy_async(ggml_backend_t backend, const void * src, void * dst, size_t size);
+    GGML_API void ggml_backend_upload_event_record(ggml_backend_event_t event, ggml_backend_t backend);
+    GGML_API bool ggml_backend_event_query(ggml_backend_event_t event, ggml_backend_t backend);
+
+    //
     // Backend device
     //
 

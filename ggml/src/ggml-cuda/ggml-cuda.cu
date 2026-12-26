@@ -1022,6 +1022,18 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
+    if (upload_stream != nullptr) {
+        CUDA_CHECK(cudaStreamSynchronize(upload_stream));
+        CUDA_CHECK(cudaStreamDestroy(upload_stream));
+    }
+    for (uint32_t i = 0; i < 8; ++i) {
+        if (upload_stage_events[i] != nullptr) {
+            CUDA_CHECK(cudaEventDestroy(upload_stage_events[i]));
+        }
+    }
+    if (upload_stage != nullptr) {
+        CUDA_CHECK(cudaFreeHost(upload_stage));
+    }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
@@ -2351,6 +2363,63 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }
 
+static cudaStream_t ggml_backend_cuda_upload_stream(ggml_backend_cuda_context * cuda_ctx) {
+    if (cuda_ctx->upload_stream == nullptr) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&cuda_ctx->upload_stream, cudaStreamNonBlocking));
+    }
+    return cuda_ctx->upload_stream;
+}
+
+static bool ggml_backend_cuda_supports_upload_stream(ggml_backend_t backend) {
+    GGML_UNUSED(backend);
+    return true;
+}
+
+static bool ggml_backend_cuda_upload_copy_async(ggml_backend_t backend, const void * src, void * dst, size_t size) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    cudaStream_t upload = ggml_backend_cuda_upload_stream(cuda_ctx);
+
+    // a pageable source stalls the host for the whole transfer (~12 ms per 76 MiB on PCIe Gen3 x8), which
+    // serialises the graph submission; copy through a small pinned ring instead so the DMA runs on the
+    // upload stream while the host moves on to the next chunk
+    constexpr size_t chunk_max = 4ull*1024*1024;
+    constexpr uint32_t slots = 8;
+    if (cuda_ctx->upload_stage == nullptr) {
+        CUDA_CHECK(cudaMallocHost((void **) &cuda_ctx->upload_stage, chunk_max*slots));
+        for (uint32_t i = 0; i < slots; ++i) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->upload_stage_events[i], cudaEventDisableTiming));
+        }
+    }
+
+    for (size_t done = 0; done < size; done += chunk_max) {
+        const size_t n = std::min(chunk_max, size - done);
+        const uint32_t slot = cuda_ctx->upload_stage_next;
+        cuda_ctx->upload_stage_next = (slot + 1) % slots;
+        cudaEvent_t event = cuda_ctx->upload_stage_events[slot];
+        void * stage = (uint8_t *) cuda_ctx->upload_stage + (size_t) slot*chunk_max;
+
+        // the slot is overwritten only once its previous DMA has completed; the host copy runs outside the
+        // stream so that it pipelines with the DMA of the previous chunks instead of serialising behind them
+        CUDA_CHECK(cudaEventSynchronize(event));
+        memcpy(stage, (const uint8_t *) src + done, n);
+        CUDA_CHECK(cudaMemcpyAsync((uint8_t *) dst + done, stage, n, cudaMemcpyHostToDevice, upload));
+        CUDA_CHECK(cudaEventRecord(event, upload));
+    }
+    return true;
+}
+
+static void ggml_backend_cuda_upload_event_record(ggml_backend_event_t event, ggml_backend_t backend) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+
+    CUDA_CHECK(cudaEventRecord((cudaEvent_t) event->context, ggml_backend_cuda_upload_stream(cuda_ctx)));
+}
+
+static bool ggml_backend_cuda_event_query(ggml_backend_event_t event, ggml_backend_t backend) {
+    GGML_UNUSED(backend);
+
+    return cudaEventQuery((cudaEvent_t) event->context) == cudaSuccess;
+}
+
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
@@ -3274,6 +3343,10 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
     /* .event_record            = */ ggml_backend_cuda_event_record,
     /* .event_wait              = */ ggml_backend_cuda_event_wait,
     /* .graph_optimize          = */ ggml_backend_cuda_graph_optimize,
+    /* .supports_upload_stream  = */ ggml_backend_cuda_supports_upload_stream,
+    /* .upload_copy_async       = */ ggml_backend_cuda_upload_copy_async,
+    /* .upload_event_record     = */ ggml_backend_cuda_upload_event_record,
+    /* .event_query             = */ ggml_backend_cuda_event_query,
 };
 
 static ggml_guid_t ggml_backend_cuda_guid() {

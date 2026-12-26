@@ -172,6 +172,13 @@ extern "C" {
 
         // (optional) sort/optimize the nodes in the graph
         void                      (*graph_optimize)    (ggml_backend_t backend, struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params);
+
+        // (optional) dedicated host-to-device upload stream, see ggml_backend_supports_upload_stream
+        bool (*supports_upload_stream)(ggml_backend_t backend);
+        bool (*upload_copy_async)     (ggml_backend_t backend, const void * src, void * dst, size_t size);
+        void (*upload_event_record)   (ggml_backend_event_t event, ggml_backend_t backend);
+        // (optional) non-blocking check whether an event recorded on the upload stream has completed
+        bool (*event_query)           (ggml_backend_event_t event, ggml_backend_t backend);
     };
 
     struct ggml_backend {

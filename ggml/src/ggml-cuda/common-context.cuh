@@ -184,6 +184,15 @@ struct ggml_backend_cuda_context {
     std::string name;
     cudaEvent_t copy_event = nullptr;
 
+    // dedicated stream for host-to-device copies, created on first use (see ggml_backend_cuda_upload_copy_async)
+    cudaStream_t upload_stream = nullptr;
+
+    // pinned staging ring for upload_copy_async, created on first use: a pageable source stalls the host for
+    // the whole transfer, staging keeps the DMA on the upload stream
+    void * upload_stage = nullptr;
+    cudaEvent_t upload_stage_events[8] = {};
+    uint32_t upload_stage_next = 0;
+
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     void * cublas_workspaces[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};

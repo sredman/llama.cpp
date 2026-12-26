@@ -81,6 +81,8 @@ struct moe_cache_lru {
     std::vector<int32_t> misses;
     std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
 
+    int32_t free_cursor = 0;    // where the search for a free slot of prefetch() starts
+
     void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
         GGML_ASSERT(n_class == (int) std::log2(1.0f/(1.0f - std::exp2(-1.0f/crf_half_life))) + 1);
         this->n_expert = n_expert;
@@ -354,6 +356,41 @@ struct moe_cache_lru {
         }
         clock[il] += n_tokens;
         return true;
+    }
+
+    // speculative prefetch: insert the given experts that are not resident into free slots, they are uploaded on
+    // the upload stream before the ids are known and a later plan() finds them as hits; only free slots are taken,
+    // an expert that does not fit is left to plan(). slots_out receives the slot of each inserted expert.
+    // returns the number of experts inserted
+    int32_t prefetch(int32_t il, const int32_t * experts, size_t n_experts, int32_t * slots_out) {
+        int32_t * row = slot_map[il];
+        int32_t n_inserted = 0;
+        for (size_t i = 0; i < n_experts; ++i) {
+            const int32_t e = experts[i];
+            if (row[e] < n_slots) {
+                continue; // already resident
+            }
+            int32_t s = -1;
+            for (int32_t t = 0; t < n_slots; ++t) {
+                const int32_t c = (free_cursor + t) % n_slots;
+                if (key_of[c] < 0) {
+                    s = c;
+                    break;
+                }
+            }
+            if (s < 0) {
+                continue; // no free slot, plan() decides
+            }
+            free_cursor = (s + 1) % n_slots;
+            const int32_t key = make_key(il, e);
+            key_of[s] = key;
+            row[e]    = s;
+            crf[key]  = 1.0f; // an expert that was never used has crf 0, which class_of() cannot take the log2 of; use() gives 1 to the selected ones
+            move(s, class_of(key));
+            n_filled++;
+            slots_out[n_inserted++] = s;
+        }
+        return n_inserted;
     }
 };
 
@@ -1078,6 +1115,8 @@ struct llama_moe_cache::impl {
 
         borrowed borrow;
         int64_t  n_fill = 0; // times the borrowed banks were filled
+
+        ggml_backend_event_t upload_event = nullptr; // recorded after the speculative prefetch uploads, see prefetch_layer
     };
 
     // layers of the same device with the same expert tensor layout share the banks and the LRU of a group
@@ -1170,6 +1209,10 @@ struct llama_moe_cache::impl {
     float    cpu_share = 0.0f;
     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
     int32_t  n_zero    = 0; // zero slots per group
+
+    bool prefetch_enabled = false; // speculative prefetch of the next layers' experts on the upload stream, LLAMA_MOE_CACHE_PREFETCH=1 enables it (measured net-negative on PCIe Gen3 x8, see the PR)
+    int32_t pf_max = 0;           // cap of experts prefetched per copy(), 0 = no cap, LLAMA_MOE_CACHE_PF_MAX
+    bool pf_trace = false;        // LLAMA_MOE_CACHE_PF_TRACE prints what each copy() prefetched
 
     size_t ram_size = 0; // budget of the RAM tier bounding the host-resident experts, 0 = they stay fully resident
 
@@ -1399,6 +1442,12 @@ struct llama_moe_cache::impl {
         // LLAMA_MOE_CACHE_IN_GRAPH=0 keeps the lookup of the host for all ubatches
         const char * env_in_graph = getenv("LLAMA_MOE_CACHE_IN_GRAPH");
         const bool in_graph = n_zero == 0 && trace == nullptr && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
+
+        const char * env_prefetch = getenv("LLAMA_MOE_CACHE_PREFETCH");
+        prefetch_enabled = env_prefetch != nullptr && atoi(env_prefetch) != 0;
+        const char * env_pf_max = getenv("LLAMA_MOE_CACHE_PF_MAX");
+        pf_max = env_pf_max != nullptr ? atoi(env_pf_max) : 0;
+        pf_trace = getenv("LLAMA_MOE_CACHE_PF_TRACE") != nullptr;
 
         std::vector<size_t> n_tensors(devices.size(), 0);
         size_t n_tensors_host = 0;
@@ -1795,6 +1844,15 @@ struct llama_moe_cache::impl {
         }
         ram_inflight_items.clear();
 
+        for (device & d : devices) {
+            if (d.upload_event != nullptr) {
+                // the last record covers every upload queued on the upload stream, wait for it before the event goes away
+                ggml_backend_event_synchronize(d.upload_event);
+                ggml_backend_event_free(d.upload_event);
+                d.upload_event = nullptr;
+            }
+        }
+
         for (group & g : groups) {
             download(g);
         }
@@ -2180,6 +2238,71 @@ struct llama_moe_cache::impl {
         return n;
     }
 
+    // speculative prefetch of the experts of layer il that are not resident, issued on the upload stream before the
+    // ids are synced, so that their transfer overlaps with the computation of the previous layers; the plan() of
+    // this copy() then finds them as hits and only the experts that did not fit in a free slot follow the normal
+    // path. Experts read with the reader or without a host address are left out. Returns the number of experts
+    // inserted, 0 when nothing was prefetched and the normal path of copy() applies
+    int32_t prefetch_layer(int32_t il, ggml_backend_t backend, group & g, layer & l, int64_t & bytes_out) {
+        if (!ggml_backend_supports_upload_stream(backend)) {
+            return 0;
+        }
+        device & d = devices[g.id];
+
+        std::vector<int32_t> missing;
+        int32_t * row = g.lru.slot_map[il];
+        for (int32_t e = 0; e < g.lru.n_expert; ++e) {
+            if (row[e] >= g.lru.n_slots) {
+                missing.push_back(e);
+            }
+        }
+        if (missing.empty()) {
+            return 0;
+        }
+        if (pf_max > 0 && (int32_t) missing.size() > pf_max) {
+            missing.resize(pf_max);
+        }
+
+        std::vector<int32_t> taken(missing.size());
+        const int32_t n_inserted = g.lru.prefetch(il, missing.data(), missing.size(), taken.data());
+        if (n_inserted == 0) {
+            return 0;
+        }
+
+        if (d.upload_event == nullptr) {
+            d.upload_event = ggml_backend_event_new(ggml_backend_get_device(backend));
+        }
+
+        int64_t bytes = 0;
+        for (int32_t i = 0; i < n_inserted; ++i) {
+            const int32_t e = missing[i];
+            const int32_t s = taken[i];
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w = l.experts[ip];
+                if (w->data == nullptr || (reader != nullptr && !pins.has(w))) {
+                    continue;
+                }
+                const size_t expert_size = w->nb[2];
+                bytes += expert_size;
+                ggml_backend_upload_copy_async(backend, (const uint8_t *) w->data + (size_t) e*expert_size,
+                        (uint8_t *) g.banks[ip]->data + (size_t) s*expert_size, expert_size);
+                for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                    if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
+                        const int64_t rows = g.scale_rows[ip][k];
+                        const size_t scale_size = (size_t) rows*sizeof(float);
+                        bytes += scale_size;
+                        ggml_backend_upload_copy_async(backend, l.scales[ip][k].data() + (size_t) e*rows,
+                                (uint8_t *) scale_bank->data + (size_t) s*scale_size, scale_size);
+                    }
+                }
+            }
+        }
+
+        ggml_backend_upload_event_record(d.upload_event, backend);
+        bytes_out = bytes;
+        return n_inserted;
+    }
+
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
         const auto it = layer_of.find(src);
         if (it == layer_of.end()) {
@@ -2224,6 +2347,23 @@ struct llama_moe_cache::impl {
         const int32_t n_used = l.n_used;
         GGML_ASSERT(n_used > 0 && ggml_nelements(sel) % n_used == 0);
         const int64_t n_tokens = ggml_nelements(sel)/n_used;
+
+        // opportunistic speculative prefetch of this layer's experts on the upload stream, off by default:
+        // nsys shows the scheduler already overlaps its host copies with the compute of previous splits, so
+        // the prefetch only adds speculative bytes and event waits the splits behind the upload stream
+        // (-19%..-30% pp on PCIe Gen3 x8, see the PR); a single-token step is decode and keeps the normal path
+        int64_t pf_bytes = 0;
+        int32_t n_pf = 0;
+        const ggml_backend_event_t up_event = devices[g.id].upload_event;
+        if (prefetch_enabled && n_tokens > 1 && ram == nullptr && g.host && !g.dev.ok &&
+                (up_event == nullptr || ggml_backend_event_query(up_event, backend))) {
+            n_pf = prefetch_layer(il, backend, g, l, pf_bytes);
+        }
+        const bool prefetched = n_pf > 0;
+        if (pf_trace) {
+            fprintf(stderr, "[pf] il=%d tokens=%lld ne=%lld nused=%d inserted=%d mb=%.1f\n", il, (long long) n_tokens,
+                    (long long) ggml_nelements(sel), n_used, n_pf, pf_bytes/1048576.0);
+        }
 
         ids.resize(ggml_nelements(sel));
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
@@ -2387,6 +2527,11 @@ struct llama_moe_cache::impl {
 
         // the next copy synchronizes the backend before it changes the slot map again
         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
+
+        if (prefetched) {
+            // the lookups of the split read the prefetched experts: order the main stream behind their upload
+            ggml_backend_event_wait(backend, devices[g.id].upload_event);
+        }
 
         return true;
     }

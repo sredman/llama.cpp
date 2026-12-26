@@ -980,6 +980,40 @@ void ggml_backend_event_wait(ggml_backend_t backend, ggml_backend_event_t event)
     backend->iface.event_wait(backend, event);
 }
 
+bool ggml_backend_supports_upload_stream(ggml_backend_t backend) {
+    GGML_ASSERT(backend);
+
+    return backend->iface.supports_upload_stream != NULL && backend->iface.supports_upload_stream(backend);
+}
+
+bool ggml_backend_upload_copy_async(ggml_backend_t backend, const void * src, void * dst, size_t size) {
+    GGML_ASSERT(backend);
+
+    if (backend->iface.upload_copy_async == NULL) {
+        return false;
+    }
+    return backend->iface.upload_copy_async(backend, src, dst, size);
+}
+
+void ggml_backend_upload_event_record(ggml_backend_event_t event, ggml_backend_t backend) {
+    GGML_ASSERT(backend);
+    GGML_ASSERT(event);
+
+    if (backend->iface.upload_event_record != NULL) {
+        backend->iface.upload_event_record(event, backend);
+    }
+}
+
+bool ggml_backend_event_query(ggml_backend_event_t event, ggml_backend_t backend) {
+    GGML_ASSERT(backend);
+    GGML_ASSERT(event);
+
+    if (backend->iface.event_query == NULL) {
+        return true;
+    }
+    return backend->iface.event_query(event, backend);
+}
+
 static void ggml_backend_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params) {
     GGML_ASSERT(backend);
     if (backend->iface.graph_optimize != NULL) {
