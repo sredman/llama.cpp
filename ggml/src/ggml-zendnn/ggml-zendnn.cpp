@@ -652,6 +652,11 @@ static struct ggml_backend_i ggml_backend_zendnn_i = {
     /* .event_record            = */ NULL,
     /* .event_wait              = */ NULL,
     /* .graph_optimize          = */ NULL,
+    /* .supports_upload_stream  = */ NULL,
+    /* .upload_copy_async       = */ NULL,
+    /* .upload_event_record     = */ NULL,
+    /* .upload_wait             = */ NULL,
+    /* .event_query             = */ NULL,
 };
 
 static ggml_guid_t ggml_backend_zendnn_guid(void) {

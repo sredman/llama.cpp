@@ -2737,6 +2737,11 @@ static const ggml_backend_i ggml_backend_meta_i = {
     /* .event_record            = */ nullptr,
     /* .event_wait              = */ nullptr,
     /* .graph_optimize          = */ nullptr,
+    /* .supports_upload_stream  = */ nullptr,
+    /* .upload_copy_async       = */ nullptr,
+    /* .upload_event_record     = */ nullptr,
+    /* .upload_wait             = */ nullptr,
+    /* .event_query             = */ nullptr,
 };
 
 bool ggml_backend_is_meta(ggml_backend_t backend) {

@@ -1596,6 +1596,11 @@ static const struct ggml_backend_i ggml_backend_et_i = {
     /* .event_record            = */ NULL,
     /* .event_wait              = */ NULL,
     /* .graph_optimize          = */ NULL,
+    /* .supports_upload_stream  = */ NULL,
+    /* .upload_copy_async       = */ NULL,
+    /* .upload_event_record     = */ NULL,
+    /* .upload_wait             = */ NULL,
+    /* .event_query             = */ NULL,
 };
 
 static const char * ggml_backend_et_device_get_name(ggml_backend_dev_t dev) {

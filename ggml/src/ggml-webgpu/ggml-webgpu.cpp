@@ -4276,6 +4276,11 @@ static ggml_backend_i ggml_backend_webgpu_i = {
     /* .event_record            = */ ggml_backend_webgpu_event_record,
     /* .event_wait              = */ ggml_backend_webgpu_event_wait,
     /* .graph_optimize          = */ NULL,
+    /* .supports_upload_stream  = */ NULL,
+    /* .upload_copy_async       = */ NULL,
+    /* .upload_event_record     = */ NULL,
+    /* .upload_wait             = */ NULL,
+    /* .event_query             = */ NULL,
 };
 
 /* End GGML Backend Interface */
