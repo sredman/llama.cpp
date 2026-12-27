@@ -1004,6 +1004,14 @@ void ggml_backend_upload_event_record(ggml_backend_event_t event, ggml_backend_t
     }
 }
 
+void ggml_backend_upload_wait(ggml_backend_t backend, ggml_backend_event_t event) {
+    GGML_ASSERT(backend);
+    GGML_ASSERT(event);
+    GGML_ASSERT(backend->iface.upload_wait != NULL);
+
+    backend->iface.upload_wait(backend, event);
+}
+
 bool ggml_backend_event_query(ggml_backend_event_t event, ggml_backend_t backend) {
     GGML_ASSERT(backend);
     GGML_ASSERT(event);

@@ -177,6 +177,8 @@ extern "C" {
         bool (*supports_upload_stream)(ggml_backend_t backend);
         bool (*upload_copy_async)     (ggml_backend_t backend, const void * src, void * dst, size_t size);
         void (*upload_event_record)   (ggml_backend_event_t event, ggml_backend_t backend);
+        // (optional) make the upload stream wait for an event recorded on another stream
+        void (*upload_wait)           (ggml_backend_t backend, ggml_backend_event_t event);
         // (optional) non-blocking check whether an event recorded on the upload stream has completed
         bool (*event_query)           (ggml_backend_event_t event, ggml_backend_t backend);
     };

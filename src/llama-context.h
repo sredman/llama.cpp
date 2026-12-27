@@ -452,6 +452,15 @@ private:
 
     copy_experts_info copy_experts;
 
+    // upload-stream ordering state of sched_copy_experts, kept across graph computes
+    struct expert_stream_state {
+        ggml_backend_event_t upload_done = nullptr; // recorded on the upload stream after the queued copies, the compute stream waits on it
+        ggml_backend_event_t dst_free    = nullptr; // recorded on the compute stream, the upload stream waits on it before rewriting a dst still in use
+    };
+    std::map<ggml_backend_t, expert_stream_state> expert_streams;
+    const ggml_tensor * expert_stream_prev_dst    = nullptr; // dst written by the previous split
+    bool                expert_stream_prev_touched = false;
+
     // graph reallocations during inference where the backend assignments did not change, split by whether the
     // graph size is the same as the previously scheduled one (unexpected) or different
     int32_t n_reallocs_same = 0;

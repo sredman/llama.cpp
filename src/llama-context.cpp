@@ -682,6 +682,19 @@ llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
+    for (auto & pair : expert_streams) {
+        expert_stream_state & es = pair.second;
+        if (es.upload_done != nullptr) {
+            ggml_backend_event_free(es.upload_done);
+            es.upload_done = nullptr;
+        }
+        if (es.dst_free != nullptr) {
+            ggml_backend_event_free(es.dst_free);
+            es.dst_free = nullptr;
+        }
+    }
+    expert_streams.clear();
+
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
 
@@ -3466,6 +3479,40 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         st.ids = ids;
     }
 
+    // queue the host experts through the pinned upload ring when possible: their DMA then runs on the upload
+    // stream and overlaps the compute of the previous split, instead of a pageable-source cudaMemcpyAsync
+    // blocking the submission thread for the whole transfer
+    auto & es       = lctx->expert_streams[backend];
+    const bool ring = ggml_backend_supports_upload_stream(backend);
+    bool queued     = false;
+
+    auto ensure_events = [&]() {
+        if (es.upload_done == nullptr) {
+            const ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+            es.upload_done = ggml_backend_event_new(dev);
+            es.dst_free    = ggml_backend_event_new(dev);
+        }
+    };
+
+    auto queue_upload = [&](size_t offset, size_t size) {
+        if (size == 0 || !ring) {
+            return false;
+        }
+        if (!ggml_backend_upload_copy_async(backend, (const uint8_t *) src->data + offset, (uint8_t *) dst->data + offset, size)) {
+            return false;
+        }
+        queued = true;
+        return true;
+    };
+
+    // the scheduler reuses dst across the splits of a layer: the compute of the previous split must finish
+    // reading it before an upload rewrites it
+    if (ring && lctx->expert_stream_prev_touched && lctx->expert_stream_prev_dst == dst) {
+        ensure_events();
+        ggml_backend_event_record(es.dst_free, backend);
+        ggml_backend_upload_wait(backend, es.dst_free);
+    }
+
     // group consecutive experts and copy them together
     for (int64_t first = 0; first < n_expert; ) {
         if (!st.used[first]) {
@@ -3485,8 +3532,13 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 e++;
                 continue;
             }
-            if (next < e && !lctx->moe_cache->upload_experts(src, dst, next*expert_size, (e - next)*expert_size)) {
-                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
+            if (next < e) {
+                const size_t off  = (size_t) next*expert_size;
+                const size_t len  = (size_t) (e - next)*expert_size;
+                const bool served = (lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, off, len)) || queue_upload(off, len);
+                if (!served) {
+                    ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + off, off, len);
+                }
             }
             e   += n;
             next = e;
@@ -3496,12 +3548,21 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         const size_t offset  = next*expert_size;
         const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
         const size_t size    = (last + 1 - next)*expert_size + padding;
-        if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
+        if (size > 0 && !((lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size)) || queue_upload(offset, size))) {
             ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
         }
 
         first = last + 1;
     }
+
+    if (queued) {
+        ensure_events();
+        // the compute of this split reads the uploaded experts: order the stream behind their transfer
+        ggml_backend_upload_event_record(es.upload_done, backend);
+        ggml_backend_event_wait(backend, es.upload_done);
+    }
+    lctx->expert_stream_prev_touched = true;
+    lctx->expert_stream_prev_dst     = dst;
 
     if (lctx->moe_cache) {
         lctx->moe_cache->flush_uploads(backend);

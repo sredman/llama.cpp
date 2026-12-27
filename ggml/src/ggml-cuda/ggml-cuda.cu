@@ -2414,6 +2414,12 @@ static void ggml_backend_cuda_upload_event_record(ggml_backend_event_t event, gg
     CUDA_CHECK(cudaEventRecord((cudaEvent_t) event->context, ggml_backend_cuda_upload_stream(cuda_ctx)));
 }
 
+static void ggml_backend_cuda_upload_wait(ggml_backend_t backend, ggml_backend_event_t event) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+
+    CUDA_CHECK(cudaStreamWaitEvent(ggml_backend_cuda_upload_stream(cuda_ctx), (cudaEvent_t) event->context, 0));
+}
+
 static bool ggml_backend_cuda_event_query(ggml_backend_event_t event, ggml_backend_t backend) {
     GGML_UNUSED(backend);
 
@@ -3346,6 +3352,7 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
     /* .supports_upload_stream  = */ ggml_backend_cuda_supports_upload_stream,
     /* .upload_copy_async       = */ ggml_backend_cuda_upload_copy_async,
     /* .upload_event_record     = */ ggml_backend_cuda_upload_event_record,
+    /* .upload_wait             = */ ggml_backend_cuda_upload_wait,
     /* .event_query             = */ ggml_backend_cuda_event_query,
 };
 
