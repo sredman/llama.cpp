@@ -3513,6 +3513,20 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         ggml_backend_upload_wait(backend, es.dst_free);
     }
 
+    // a large ubatch would upload nearly all its experts again on every pass: make the selected ones
+    // resident first, so that the loop below gathers them from the cache, consecutive ubatches of a
+    // prompt sharing most of their experts
+    const bool filled = ring && lctx->moe_cache && lctx->moe_cache->fill_large(backend, src, st.used);
+    if (filled) {
+        // the fills rewrite slots that the gathers of the previous splits may still read, and the gathers
+        // below read the slots the fills write
+        ensure_events();
+        ggml_backend_event_record(es.dst_free, backend);
+        ggml_backend_upload_wait(backend, es.dst_free);
+        ggml_backend_upload_event_record(es.upload_done, backend);
+        ggml_backend_event_wait(backend, es.upload_done);
+    }
+
     // group consecutive experts and copy them together
     for (int64_t first = 0; first < n_expert; ) {
         if (!st.used[first]) {

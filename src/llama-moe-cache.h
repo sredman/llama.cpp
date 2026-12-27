@@ -85,6 +85,14 @@ public:
     // returns the number of experts copied, 0 if expert e is not in the cache
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
 
+    // for large batches: make the experts selected in the current graph resident in the cache, so that
+    // copy_experts gathers them from device memory instead of the host source being uploaded again.
+    // used[e] is true when expert e is selected by the graph. Experts beyond the slot capacity are left
+    // to the host path, the hottest ones (CRF) are kept.
+    // returns true when fills were queued on the upload stream, the caller must order its device-side
+    // copies behind them
+    bool fill_large(ggml_backend_t backend, const ggml_tensor * src, const std::vector<bool> & used);
+
     // for large batches: queue an upload of size bytes at offset of the host experts w to the copy dst of w with direct I/O
     // returns false if direct I/O is not used for w
     bool upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size);

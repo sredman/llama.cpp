@@ -2238,6 +2238,87 @@ struct llama_moe_cache::impl {
         return n;
     }
 
+    // see the public fill_large: the slot capacity keeps the hottest experts of the graph, their fills go
+    // to the banks on the upload stream, the rest of the selection follows the host path of the caller
+    bool fill_large(ggml_backend_t backend, const ggml_tensor * src, const std::vector<bool> & used) {
+        if (const char * e = getenv("LLAMA_MOE_CACHE_FILL_LARGE"); e != nullptr && atoi(e) == 0) {
+            return false;
+        }
+        const auto it = bindings.find(src);
+        if (it == bindings.end()) {
+            return false;
+        }
+        const binding & b = it->second;
+        const int32_t  il = b.il;
+        group       & g  = groups[layers[il].ig];
+        layer       & l  = layers[il];
+
+        // borrowed banks are overwritten by the large ubatches, a device-side lookup does not know the host
+        // state, and a tensor whose bytes are not at hand cannot be filled here
+        if (is_borrowed(l.ig) || g.dev.dev_newer || !ggml_backend_supports_upload_stream(backend)) {
+            return false;
+        }
+        for (const ggml_tensor * w : l.experts) {
+            if (w->data == nullptr) {
+                return false;
+            }
+        }
+
+        const int64_t n_expert = (int64_t) used.size();
+        std::vector<int32_t> uniq;
+        uniq.reserve((size_t) n_expert);
+        for (int64_t e = 0; e < n_expert; ++e) {
+            if (used[(size_t) e]) {
+                uniq.push_back((int32_t) e);
+            }
+        }
+        if (uniq.empty()) {
+            return false;
+        }
+        // a fair share of the arena per layer: without it the last layers of a pass evict the first ones
+        // and nothing survives to the next pass
+        const size_t quota = std::max<size_t>(1, (size_t) g.lru.n_slots / g.layers.size());
+        if (uniq.size() > quota) {
+            // keep the hottest experts within the quota, the coldest ones follow the host path
+            std::sort(uniq.begin(), uniq.end(), [&](int32_t a, int32_t c) {
+                return g.lru.crf[g.lru.make_key(il, a)] > g.lru.crf[g.lru.make_key(il, c)];
+            });
+            uniq.resize(std::min(quota, (size_t) g.lru.n_slots));
+        }
+
+        std::vector<moe_cache_lru::fill>     fills;
+        std::vector<moe_cache_lru::fill>     cpu;
+        std::vector<moe_cache_lru::eviction> evicted;
+        size_t n_hit = 0;
+        auto   none  = [](size_t) { return (size_t) 0; };
+        if (!g.lru.plan(il, uniq.data(), uniq.size(), 1, 1, 0, none, fills, cpu, evicted, n_hit) || fills.empty()) {
+            return false;
+        }
+        // the host state changed: the next in-graph lookup must be given the new slot maps, see copy()
+        g.dev.host_newer = true;
+
+        for (const moe_cache_lru::fill & f : fills) {
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w    = l.experts[ip];
+                ggml_tensor       * bank = g.banks[ip];
+                const size_t expert_size = w->nb[2];
+                ggml_backend_upload_copy_async(backend, (const uint8_t *) w->data + (size_t) f.expert*expert_size,
+                        (uint8_t *) bank->data + (size_t) f.slot*expert_size, expert_size);
+                for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                    ggml_tensor * scale_bank = g.scale_banks[ip][k];
+                    if (scale_bank == nullptr) {
+                        continue;
+                    }
+                    const int64_t rows       = g.scale_rows[ip][k];
+                    const size_t  scale_size = (size_t) rows*sizeof(float);
+                    ggml_backend_upload_copy_async(backend, l.scales[ip][k].data() + (size_t) f.expert*rows,
+                            (uint8_t *) scale_bank->data + (size_t) f.slot*scale_size, scale_size);
+                }
+            }
+        }
+        return true;
+    }
+
     // speculative prefetch of the experts of layer il that are not resident, issued on the upload stream before the
     // ids are synced, so that their transfer overlaps with the computation of the previous layers; the plan() of
     // this copy() then finds them as hits and only the experts that did not fit in a free slot follow the normal
@@ -3144,6 +3225,10 @@ bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
 
 int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
     return pimpl->copy_experts(backend, w, dst, e, last);
+}
+
+bool llama_moe_cache::fill_large(ggml_backend_t backend, const ggml_tensor * src, const std::vector<bool> & used) {
+    return pimpl->fill_large(backend, src, used);
 }
 
 bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size) {
