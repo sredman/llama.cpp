@@ -3483,7 +3483,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     // stream and overlaps the compute of the previous split, instead of a pageable-source cudaMemcpyAsync
     // blocking the submission thread for the whole transfer
     auto & es       = lctx->expert_streams[backend];
-    const bool ring = ggml_backend_supports_upload_stream(backend);
+    static const bool no_ring = getenv("LLAMA_MOE_CACHE_NO_RING") != nullptr;
+    const bool ring = ggml_backend_supports_upload_stream(backend) && !no_ring;
     bool queued     = false;
 
     auto ensure_events = [&]() {

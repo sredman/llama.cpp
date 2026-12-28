@@ -2382,8 +2382,14 @@ static bool ggml_backend_cuda_upload_copy_async(ggml_backend_t backend, const vo
     // a pageable source stalls the host for the whole transfer (~12 ms per 76 MiB on PCIe Gen3 x8), which
     // serialises the graph submission; copy through a small pinned ring instead so the DMA runs on the
     // upload stream while the host moves on to the next chunk
-    constexpr size_t chunk_max = 4ull*1024*1024;
-    constexpr uint32_t slots = 8;
+    static const size_t chunk_max = [] {
+        const char * e = getenv("LLAMA_MOE_CACHE_RING_CHUNK_MIB");
+        return (size_t) (e != nullptr ? atoi(e) : 16)*1024*1024;
+    }();
+    static const uint32_t slots = [] {
+        const char * e = getenv("LLAMA_MOE_CACHE_RING_SLOTS");
+        return (uint32_t) (e != nullptr ? atoi(e) : 4);
+    }();
     if (cuda_ctx->upload_stage == nullptr) {
         CUDA_CHECK(cudaMallocHost((void **) &cuda_ctx->upload_stage, chunk_max*slots));
         for (uint32_t i = 0; i < slots; ++i) {
